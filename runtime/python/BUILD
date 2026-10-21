@@ -161,7 +161,9 @@ cc_library(
     name = "ifrt_client_factory",
     srcs = ["ifrt_client_factory.cc"],
     hdrs = ["ifrt_client_factory.h"],
-    visibility = [":internal"],
+    visibility = [
+        ":internal",
+    ],
     deps = [
         "@abseil-cpp//absl/base:no_destructor",
         "@abseil-cpp//absl/container:flat_hash_map",
