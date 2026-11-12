@@ -16,13 +16,14 @@
 
 from collections.abc import Callable, Sequence
 import os
-from typing import Any
+from typing import Any, cast
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import export as jax_export
 from jax import sharding as jax_sharding
+from jax.experimental import layout as jax_layout
 import jax.numpy as jnp
 import numpy as np
 
@@ -43,6 +44,7 @@ def _build_plan(
     kwargs_spec: dict[str, Any] | None = None,
     *,
     num_weight_leaves: int | None = None,
+    model_inputs_layout: Sequence[Any] | None = None,
     enable_input_r1: bool = True,
     enable_output_r1: bool = True,
 ) -> tpu_io_optimization.TpuIoOptimizationPlan | None:
@@ -56,6 +58,7 @@ def _build_plan(
       args_spec,
       kwargs_spec or {},
       num_weight_leaves=num_weight_leaves,
+      model_inputs_layout=model_inputs_layout,
       enable_input_r1_optimization=enable_input_r1,
       enable_output_r1_optimization=enable_output_r1,
   )
@@ -207,6 +210,104 @@ class TpuIoOptimizationPlanTest(parameterized.TestCase):
             ),
             ({}, s2d),
         )
+    )
+
+  def test_unused_user_input_is_skipped(self):
+    inputs_spec = {
+        "unused": jax.ShapeDtypeStruct((2, 4), jnp.float32),
+        "used": jax.ShapeDtypeStruct((2, 4), jnp.float32),
+    }
+    plan = _build_plan(
+        lambda params, inp: inp["used"] * params["w"],
+        ({"w": jax.ShapeDtypeStruct((4,), jnp.float32)}, inputs_spec),
+        enable_output_r1=False,
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1]["unused"].shape, (2, 4))
+    self.assertEqual(plan.args_spec[1]["used"].shape, (8,))
+
+  @parameterized.named_parameters(
+      (
+          "kwargs_donate_argnames",
+          lambda: (
+              jax.jit(
+                  lambda params, inputs, extra: inputs + extra,
+                  donate_argnames="inputs",
+              ),
+              ({},),
+              {
+                  "inputs": jax.ShapeDtypeStruct((2, 4), jnp.float32),
+                  "extra": jax.ShapeDtypeStruct((2, 4), jnp.float32),
+              },
+          ),
+      ),
+      (
+          "custom_compiler_options",
+          lambda: (
+              jax.jit(
+                  lambda params, x: x + 1.0,
+                  compiler_options={"xla_embed_ir_in_executable": True},
+              ),
+              ({}, jax.ShapeDtypeStruct((2, 4), jnp.float32)),
+          ),
+      ),
+      (
+          "explicit_model_inputs_layout",
+          lambda: (
+              lambda params, x: x + 1.0,
+              ({}, jax.ShapeDtypeStruct((2, 4), jnp.float32)),
+              {},
+              {"model_inputs_layout": [None, cast(Any, object())]},
+          ),
+      ),
+      (
+          "jit_device_option",
+          lambda: (
+              jax.jit(lambda params, x: x + 1.0, device=jax.devices()[0]),
+              ({}, jax.ShapeDtypeStruct((2, 4), jnp.float32)),
+          ),
+      ),
+      (
+          "pinned_host_input",
+          lambda: (
+              lambda params, x: x + 1.0,
+              (
+                  {},
+                  jax.ShapeDtypeStruct(
+                      (2, 4),
+                      jnp.float32,
+                      sharding=jax_sharding.SingleDeviceSharding(
+                          jax.devices()[0], memory_kind="pinned_host"
+                      ),
+                  ),
+              ),
+          ),
+      ),
+      (
+          "custom_input_layout",
+          lambda: (
+              lambda params, x: x + 1.0,
+              (
+                  {},
+                  jax.ShapeDtypeStruct(
+                      (2, 4),
+                      jnp.float32,
+                      sharding=jax_layout.Format(
+                          jax_layout.Layout(major_to_minor=(1, 0)),
+                          jax_sharding.SingleDeviceSharding(jax.devices()[0]),
+                      ),
+                  ),
+              ),
+          ),
+      ),
+  )
+  def test_unsupported_export_features_return_none(self, build_case):
+    case = build_case()
+    extra_kwargs = case[3] if len(case) == 4 else {}
+    kwargs_spec = case[2] if len(case) >= 3 else None
+    self.assertIsNone(
+        _build_plan(case[0], case[1], kwargs_spec, **extra_kwargs)
     )
 
 
