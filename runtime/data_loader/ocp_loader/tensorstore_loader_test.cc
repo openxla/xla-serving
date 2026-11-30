@@ -25,6 +25,7 @@
 #include "gtest/gtest.h"
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/status_matchers.h"  // from @abseil-cpp
+#include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/host_buffer_matcher.h"  // from @xla_serving
@@ -33,13 +34,16 @@
 #include "runtime/data_loader/ocp_loader/common_types.h"  // from @xla_serving
 #include "runtime/data_loader/ocp_loader/shared.h"  // from @xla_serving
 #include "xla/hlo/ir/hlo_sharding.h"  // from @xla
+#include "xla/pjrt/pjrt_layout.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
 #include "xla/python/ifrt/client.h"  // from @xla
+#include "xla/python/ifrt/device_list.h"  // from @xla
 #include "xla/python/ifrt/memory.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/python/ifrt/test_util.h"  // from @xla
 #include "xla/python/pjrt_ifrt/xla_sharding.h"  // from @xla
+#include "xla/python/version.h"  // from @xla
 #include "xla/tsl/concurrency/future.h"  // from @xla
 #include "xla/tsl/platform/env.h"  // from @xla
 #include "xla/tsl/platform/statusor.h"  // from @xla
@@ -49,6 +53,22 @@
 
 namespace xla_serving {
 namespace {
+
+using ::absl_testing::IsOkAndHolds;
+
+// Returns the layout of `array` as a string, or an error if it has none.
+absl::StatusOr<std::string> PjRtLayoutString(const xla::ifrt::Array& array) {
+#if JAX_XLA_VERSION_NUMBER >= 95
+  std::shared_ptr<const xla::PjRtLayout> layout = array.pjrt_layout();
+#else
+  TF_ASSIGN_OR_RETURN(std::shared_ptr<const xla::PjRtLayout> layout,
+                      array.pjrt_layout());
+#endif
+  if (layout == nullptr) {
+    return absl::NotFoundError("The array has no layout.");
+  }
+  return layout->ToString();
+}
 
 TEST(TensorstoreLoaderTest, Basic) {
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), tsl::ThreadOptions(),
@@ -269,6 +289,151 @@ TEST(TensorstoreLoaderTest, FailsWithInvalidLayout) {
       absl_testing::StatusIs(
           absl::StatusCode::kInvalidArgument
           ));
+}
+
+TEST(TensorstoreLoaderTest, LoadStripsDeviceTilingOnCpu) {
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), tsl::ThreadOptions(),
+                                      "TestThreadPool", /*num_threads=*/4);
+
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::ifrt::Client> client,
+                          xla::ifrt::test_util::GetClient());
+  std::vector<int> device_ids = {0};
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(client.get(), device_ids));
+
+  std::string parent_path = tsl::GetDataDependencyFilepath(
+      "runtime/data_loader/testdata");
+
+  // Row-major 1D-tiled layout {1,0:T(16)} (e.g., SparseCore table layout).
+  xla::LayoutProto row_major_tiled;
+  row_major_tiled.add_minor_to_major(1);
+  row_major_tiled.add_minor_to_major(0);
+  row_major_tiled.add_tiles()->add_dimensions(16);
+
+  // Column-major 2D-tiled layout {0,1:T(8,128)(2,1)} (e.g., TensorCore layout).
+  xla::LayoutProto col_major_tiled;
+  col_major_tiled.add_minor_to_major(0);
+  col_major_tiled.add_minor_to_major(1);
+  xla::TileProto* first_tile = col_major_tiled.add_tiles();
+  first_tile->add_dimensions(8);
+  first_tile->add_dimensions(128);
+  xla::TileProto* second_tile = col_major_tiled.add_tiles();
+  second_tile->add_dimensions(2);
+  second_tile->add_dimensions(1);
+
+  std::vector<TensorStoreLoadSpec> specs;
+  specs.push_back({
+      .json_ts_spec_string =
+          "{\"driver\": \"zarr\", \"kvstore\": {\"driver\": \"ocdbt\", "
+          "\"base\": {\"driver\": \"file\", \"path\": \"spmd_ocdbt_gen\"}, "
+          "\"path\": \"param_0\"}}",
+      .op_sharding = xla::HloSharding::Replicate().ToProto(),
+      .per_shard_shape = {2, 2},
+      .global_shape = {2, 2},
+      .dtype = xla::PrimitiveType::F32,
+      .shards = {{.device_id = 0, .index_offset = {0, 0}}},
+      .array_name = "param_0",
+      .layout = row_major_tiled,
+  });
+  specs.push_back({
+      .json_ts_spec_string =
+          "{\"driver\": \"zarr\", \"kvstore\": {\"driver\": \"ocdbt\", "
+          "\"base\": {\"driver\": \"file\", \"path\": \"spmd_ocdbt_gen\"}, "
+          "\"path\": \"param_1\"}}",
+      .op_sharding = xla::HloSharding::Replicate().ToProto(),
+      .per_shard_shape = {2, 4},
+      .global_shape = {2, 4},
+      .dtype = xla::PrimitiveType::F32,
+      .shards = {{.device_id = 0, .index_offset = {0, 0}}},
+      .array_name = "param_1",
+      .layout = col_major_tiled,
+  });
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla::ifrt::ArrayRef> results,
+      LoadFromTensorstore(client.get(), specs, /*base_dir=*/parent_path,
+                          /*opts=*/{}, CheckpointType::kOcdbt));
+  ASSERT_EQ(results.size(), 2);
+
+  EXPECT_THAT(PjRtLayoutString(*results[0]), IsOkAndHolds("{1,0}"));
+  EXPECT_THAT(PjRtLayoutString(*results[1]), IsOkAndHolds("{0,1}"));
+
+  TF_ASSERT_OK_AND_ASSIGN(xla::HloSharding hlo_sharding,
+                          xla::HloSharding::FromProto(*specs[0].op_sharding));
+  xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), hlo_sharding);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla_serving::HostBuffer host_buffer0,
+      xla_serving::sharding_internal::MakeHostBufferFromArray(
+          *client, *results[0], ifrt_sharding, device_list, thread_pool)
+          .Await());
+  EXPECT_THAT(host_buffer0, xla_serving::HostBufferEq(xla_serving::AsHostBuffer<float>(
+                                {0, 1, 2, 3}, xla::ifrt::Shape({2, 2}))));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla_serving::HostBuffer host_buffer1,
+      xla_serving::sharding_internal::MakeHostBufferFromArray(
+          *client, *results[1], ifrt_sharding, device_list, thread_pool)
+          .Await());
+  EXPECT_THAT(host_buffer1,
+              xla_serving::HostBufferEq(xla_serving::AsHostBuffer<float>(
+                  {4, 5, 6, 7, 8, 9, 10, 11}, xla::ifrt::Shape({2, 4}))));
+}
+
+TEST(TensorstoreLoaderTest, DirectLoaderStripsDeviceTilingOnCpu) {
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), tsl::ThreadOptions(),
+                                      "TestThreadPool", /*num_threads=*/4);
+
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::ifrt::Client> client,
+                          xla::ifrt::test_util::GetClient());
+  std::vector<int> device_ids = {0};
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(client.get(), device_ids));
+
+  std::string parent_path = tsl::GetDataDependencyFilepath(
+      "runtime/data_loader/testdata");
+
+  xla::LayoutProto tiled_layout;
+  tiled_layout.add_minor_to_major(1);
+  tiled_layout.add_minor_to_major(0);
+  tiled_layout.add_tiles()->add_dimensions(16);
+
+  std::vector<TensorStoreLoadSpec> specs;
+  specs.push_back({
+      .json_ts_spec_string =
+          "{\"driver\": \"zarr\", \"kvstore\": {\"driver\": \"ocdbt\", "
+          "\"base\": {\"driver\": \"file\", \"path\": \"spmd_ocdbt_gen\"}, "
+          "\"path\": \"param_0\"}}",
+      .op_sharding = xla::HloSharding::Replicate().ToProto(),
+      .per_shard_shape = {2, 2},
+      .global_shape = {2, 2},
+      .dtype = xla::PrimitiveType::F32,
+      .shards = {{.device_id = 0, .index_offset = {0, 0}}},
+      .array_name = "param_0",
+      .layout = tiled_layout,
+  });
+
+  TF_ASSERT_OK_AND_ASSIGN(auto context, GetOcdbtContext());
+  TensorStoreLoader loader(client.get(), context);
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
+                          loader.Load(specs, /*base_dir=*/parent_path));
+  ASSERT_EQ(results.size(), 1);
+  EXPECT_THAT(PjRtLayoutString(*results[0]), IsOkAndHolds("{1,0}"));
+
+  TF_ASSERT_OK_AND_ASSIGN(xla::HloSharding hlo_sharding,
+                          xla::HloSharding::FromProto(*specs[0].op_sharding));
+  xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), hlo_sharding);
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla_serving::HostBuffer host_buffer,
+      xla_serving::sharding_internal::MakeHostBufferFromArray(
+          *client, *results[0], ifrt_sharding, device_list, thread_pool)
+          .Await());
+  EXPECT_THAT(host_buffer, xla_serving::HostBufferEq(xla_serving::AsHostBuffer<float>(
+                               {0, 1, 2, 3}, xla::ifrt::Shape({2, 2}))));
 }
 
 TEST(TensorstoreLoaderTest, LoadShardedOcdbt) {

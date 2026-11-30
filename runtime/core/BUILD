@@ -245,6 +245,7 @@ cc_library(
         "@xla//xla/hlo/parser:hlo_parser",
         "@xla//xla/mlir/utils:error_util",
         "@xla//xla/mlir/utils:type_util",
+        "@xla//xla/pjrt:layout_mode",
         "@xla//xla/pjrt/proto:compile_options_proto_cc",
         "@xla//xla/python:refine_polymorphic_shapes",
         "@xla//xla/python/ifrt",

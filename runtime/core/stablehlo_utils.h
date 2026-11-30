@@ -132,6 +132,14 @@ absl::Status SetPlatformIndex(mlir::ModuleOp module,
                               absl::Span<const std::string> supported_platforms,
                               absl::string_view platform_name);
 
+// Strips device-specific attributes (such as tilings and memory space) from the
+// explicit `mhlo.layout_mode` layouts of the "main" function's arguments and
+// results, keeping the dimension order and the sub-byte element size. The XLA
+// CPU client compiles these values with the given layouts, but only accepts
+// untiled buffers, so a module with layouts pinned for another platform (e.g.
+// TPU tilings) must be stripped before it is compiled for CPU.
+absl::Status StripDeviceLayoutModesForCpu(mlir::ModuleOp module);
+
 // Refines dynamic shapes of an MLIR module if needed.
 //
 // This function refines the dynamic shapes of the "main" function's inputs
