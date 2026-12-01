@@ -91,6 +91,7 @@ bool DataTypeCanUseMemCpy(xla::ifrt::DType dtype) {
     case xla::ifrt::DType::Kind::kOpaque:
     case xla::ifrt::DType::Kind::kInvalid:
     case xla::ifrt::DType::Kind::kString:
+    case xla::ifrt::DType::Kind::kBytes:
       return false;
   }
 }
