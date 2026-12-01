@@ -465,6 +465,7 @@ absl::Status ValidateIOType(xla::ifrt::DType dtype) {
     case xla::ifrt::DType::kOpaque:
     case xla::ifrt::DType::kToken:
     case xla::ifrt::DType::kString:
+    case xla::ifrt::DType::kBytes:
       return absl::InvalidArgumentError(
           absl::StrCat("Type: ", dtype, " is not supported."));
     default:
