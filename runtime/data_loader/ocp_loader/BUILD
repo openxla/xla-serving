@@ -215,7 +215,7 @@ cc_test(
         ":tensorstore_loader",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
-        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/types:span",
         "@googletest//:gtest_main",
         "@tensorstore//tensorstore/driver/zarr",  # tensorstore driver
@@ -224,6 +224,8 @@ cc_test(
         "@tsl//tsl/platform:path",
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/hlo/ir:hlo",
+        "@xla//xla/pjrt:pjrt_layout",
+        "@xla//xla/python:version",
         "@xla//xla/python/ifrt",
         "@xla//xla/python/ifrt:test_util",
         "@xla//xla/python/pjrt_ifrt:tfrt_cpu_client_test_lib",

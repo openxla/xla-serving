@@ -163,6 +163,24 @@ absl::StatusOr<std::string> ResolveRelativePathAndApplyDefaults(
   return json_ts_spec.dump();
 }
 
+// Strips device-specific layout attributes (such as TPU tilings and memory
+// space) when loading onto CPU, since PjRt CPU buffers only accept untiled
+// layouts with standard minor-to-major order. Preserves `minor_to_major` and
+// the sub-byte element size so dimension ordering and rank validation remain
+// intact. `StripDeviceLayoutModesForCpu` strips the compiled module's layouts
+// the same way.
+std::optional<xla::LayoutProto> SanitizeLayoutForPlatform(
+    const std::optional<xla::LayoutProto>& layout,
+    const xla::ifrt::Client& ifrt_client) {
+  if (!layout.has_value() || ifrt_client.platform_name() != "cpu") {
+    return layout;
+  }
+  xla::LayoutProto cpu_layout;
+  *cpu_layout.mutable_minor_to_major() = layout->minor_to_major();
+  cpu_layout.set_element_size_in_bits(layout->element_size_in_bits());
+  return cpu_layout;
+}
+
 absl::StatusOr<tensorstore::DataType> GetTensorStoreDataTypeForPrimitiveType(
     xla::PrimitiveType type) {
   TF_ASSIGN_OR_RETURN(auto ifrt_dtype, xla::ifrt::ToDType(type));
@@ -271,9 +289,11 @@ absl::StatusOr<xla::ifrt::ArrayRef> TensorStoreLoader::LoadSingleArray(
                            .status());
 
     std::shared_ptr<xla::ifrt::PjRtLayout> layout_ref;
-    if (spec.layout.has_value()) {
+    if (std::optional<xla::LayoutProto> sanitized_layout =
+            SanitizeLayoutForPlatform(spec.layout, *ifrt_client_);
+        sanitized_layout.has_value()) {
       TF_ASSIGN_OR_RETURN(xla::Layout layout,
-                          xla::Layout::FromProto(spec.layout.value()));
+                          xla::Layout::FromProto(*sanitized_layout));
       std::shared_ptr<xla::PjRtLayout> pjrt_layout =
           std::make_shared<xla::PjRtLayout>(std::move(layout));
       layout_ref = xla::ifrt::PjRtLayout::Create(std::move(pjrt_layout));

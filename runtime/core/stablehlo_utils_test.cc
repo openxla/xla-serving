@@ -227,6 +227,53 @@ TEST(GetStableHloIOSpecTest, SucceedsWhenInputArgHasTokenType) {
   EXPECT_THAT(spec.outputs, ElementsAreArray(expected_outputs));
 }
 
+TEST(StripDeviceLayoutModesForCpuTest, StripsDeviceAttributesOnly) {
+  constexpr absl::string_view stablehlo_str = R"(
+  module @jit_fn {
+    func.func @main(
+        %arg0: tensor<128x4xbf16> {mhlo.layout_mode = "{1,0:T(16)}"},
+        %arg1: tensor<64x16xbf16> {mhlo.layout_mode = "{0,1:T(8,128)(2,1)}"},
+        %arg2: tensor<8x8xf32> {mhlo.layout_mode = "{0,1}"},
+        %arg3: tensor<8x8xf32> {mhlo.layout_mode = "default"},
+        %arg4: tensor<8x8xf32>,
+        %arg5: tensor<8x8xi4> {mhlo.layout_mode = "{1,0:T(32)E(4)}"})
+        -> (tensor<128x4xbf16> {mhlo.layout_mode = "{1,0:T(16)}"}) {
+      return %arg0 : tensor<128x4xbf16>
+    }
+  })";
+  StableHloLoader loader;
+  auto module = loader.Load(stablehlo_str).value();
+  ASSERT_TRUE(module);
+
+  TF_ASSERT_OK(StripDeviceLayoutModesForCpu(*module));
+
+  auto main = module->lookupSymbol<mlir::func::FuncOp>("main");
+  auto layout_mode = [](mlir::StringAttr attr) {
+    return attr ? attr.getValue().str() : "";
+  };
+  EXPECT_EQ(layout_mode(
+                main.getArgAttrOfType<mlir::StringAttr>(0, "mhlo.layout_mode")),
+            "{1,0}");
+  EXPECT_EQ(layout_mode(
+                main.getArgAttrOfType<mlir::StringAttr>(1, "mhlo.layout_mode")),
+            "{0,1}");
+  EXPECT_EQ(layout_mode(
+                main.getArgAttrOfType<mlir::StringAttr>(2, "mhlo.layout_mode")),
+            "{0,1}");
+  EXPECT_EQ(layout_mode(
+                main.getArgAttrOfType<mlir::StringAttr>(3, "mhlo.layout_mode")),
+            "default");
+  EXPECT_EQ(layout_mode(
+                main.getArgAttrOfType<mlir::StringAttr>(4, "mhlo.layout_mode")),
+            "");
+  EXPECT_EQ(layout_mode(
+                main.getArgAttrOfType<mlir::StringAttr>(5, "mhlo.layout_mode")),
+            "{1,0:E(4)}");
+  EXPECT_EQ(layout_mode(main.getResultAttrOfType<mlir::StringAttr>(
+                0, "mhlo.layout_mode")),
+            "{1,0}");
+}
+
 TEST(RefineShapesIfNeededTest, SkipWhenNoAttribute) {
   const int old_log_level = absl::SetVLogLevel("stablehlo_utils", 2);
   constexpr absl::string_view stablehlo_str = R"(

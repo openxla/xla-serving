@@ -307,6 +307,13 @@ absl::StatusOr<std::unique_ptr<LoadedStableHlo>> LoadedStableHlo::Create(
           SetPlatformIndex(module.get(), spec.target_platforms, platform_name));
     }
 
+    // Weights are loaded onto CPU without device-specific layout attributes
+    // (see `tensorstore_loader.cc`), so compile the module for the same
+    // layouts.
+    if (platform_name == "cpu") {
+      TF_RETURN_IF_ERROR(StripDeviceLayoutModesForCpu(module.get()));
+    }
+
     // Validate JAX function USED input and output are consistent with that in
     // the MLIR module.
     TF_ASSIGN_OR_RETURN(
