@@ -14,6 +14,7 @@
 
 #include "runtime/core/arena_h2d_transfer_executor.h"  // from @xla_serving
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -46,6 +47,8 @@
 #include "xla/python/ifrt/device.h"  // from @xla
 #include "xla/python/ifrt/device_list.h"  // from @xla
 #include "xla/python/ifrt/dtype.h"  // from @xla
+#include "xla/python/ifrt/index.h"  // from @xla
+#include "xla/python/ifrt/index_domain.h"  // from @xla
 #include "xla/python/ifrt/memory.h"  // from @xla
 #include "xla/python/ifrt/rtti.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
@@ -80,10 +83,9 @@ struct DeviceArenaEntry {
   // Size in bytes of `on_device_shape` in device memory (queried via
   // `CommonPjRtClient::GetOnDeviceBytesCount`).
   int64_t on_device_bytes;
-  // Byte strides of `source_buffer` along each dimension.
-  absl::InlinedVector<int64_t, 4> byte_strides;
-  // Host source buffer providing the data pointer and keeping backing host
-  // memory alive until async individual H2D transfers complete.
+  // Host source buffer providing the data pointer and optional byte strides,
+  // and keeping backing host memory alive until async individual H2D transfers
+  // complete.
   HostBuffer source_buffer;
 };
 
@@ -132,6 +134,22 @@ absl::Status ValidateInputByteStrides(const HostBuffer& input) {
   return absl::OkStatus();
 }
 
+absl::StatusOr<absl::InlinedVector<int64_t, 4>> ResolveInputByteStrides(
+    const HostBuffer& input) {
+  TF_RETURN_IF_ERROR(ValidateInputByteStrides(input));
+  if (input.byte_strides().has_value()) {
+    return *input.byte_strides();
+  }
+  TF_ASSIGN_OR_RETURN(xla::PrimitiveType primitive_type,
+                      xla::ifrt::ToPrimitiveType(input.dtype()));
+  xla::Shape host_shape =
+      xla::ShapeUtil::MakeShape(primitive_type, input.shape().dims());
+  absl::InlinedVector<int64_t, 4> byte_strides(input.shape().dims().size());
+  TF_RETURN_IF_ERROR(xla::ShapeUtil::UnpackedByteStrides(
+      host_shape, absl::MakeSpan(byte_strides)));
+  return byte_strides;
+}
+
 // Normalizes a single-device maximal `HloSharding` into a
 // `SingleDeviceSharding` targeting its unique device.
 absl::StatusOr<xla::ifrt::ShardingRef> ResolveSingleDeviceHloSharding(
@@ -146,6 +164,229 @@ absl::StatusOr<xla::ifrt::ShardingRef> ResolveSingleDeviceHloSharding(
         "LookupDevice returned null for device id ", unique_device_id));
   }
   return xla::ifrt::SingleDeviceSharding::Create(target_device, memory_kind);
+}
+
+// Represents a single shard's target device and zero-copy host view into the
+// original HostBuffer.
+struct ShardTarget {
+  // Target device assigned to receive this shard.
+  xla::ifrt::Device* device;
+  // Zero-copy view of this shard's data sharing ownership with the input
+  // HostBuffer.
+  HostBuffer source_buffer;
+};
+
+// Decision-only plan produced for an input eligible for arena H2D transfer.
+struct H2DTransferPlan {
+  // Unpadded logical shape shared by every shard in `shard_targets`.
+  xla::Shape shard_shape;
+  // Ordered to match the target sharding's addressable device list (1 for
+  // single-device, N for replicated or partitioned).
+  std::vector<ShardTarget> shard_targets;
+  // The sharding to attach to the assembled PjRtArray (may be narrowed from a
+  // multi-device maximal HloSharding to a SingleDeviceSharding).
+  xla::ifrt::ShardingRef effective_sharding;
+};
+
+// Builds a transfer plan for an unpartitioned (single-device or replicated)
+// input where the full tensor is transferred to each addressable device in
+// `effective_sharding`.
+absl::StatusOr<H2DTransferPlan> MakeUnpartitionedTransferPlan(
+    const HostBuffer& input, xla::ifrt::ShardingRef effective_sharding) {
+  TF_RETURN_IF_ERROR(ValidateInputByteStrides(input));
+  absl::Span<xla::ifrt::Device* const> devices =
+      effective_sharding->devices()->AddressableDeviceList()->devices();
+  if (devices.empty()) {
+    return absl::InvalidArgumentError(
+        "Target sharding has no addressable devices.");
+  }
+
+  TF_ASSIGN_OR_RETURN(xla::PrimitiveType primitive_type,
+                      xla::ifrt::ToPrimitiveType(input.dtype()));
+  xla::Shape full_xla_shape =
+      xla::ShapeUtil::MakeShape(primitive_type, input.shape().dims());
+  std::vector<ShardTarget> shard_targets;
+  shard_targets.reserve(devices.size());
+  for (xla::ifrt::Device* device : devices) {
+    shard_targets.push_back(ShardTarget{
+        .device = device,
+        .source_buffer = input,
+    });
+  }
+  return H2DTransferPlan{
+      .shard_shape = std::move(full_xla_shape),
+      .shard_targets = std::move(shard_targets),
+      .effective_sharding = std::move(effective_sharding),
+  };
+}
+
+// Inspects partitioned/tiled sharding to determine if it qualifies for arena
+// transfer and computes zero-copy pointer views for each shard without copying
+// host data.
+absl::StatusOr<H2DTransferPlan> GetShardedTransferPlan(
+    const HostBuffer& input, const xla::ifrt::ShardingRef& sharding) {
+  absl::InlinedVector<int64_t, 4> byte_strides;
+  TF_ASSIGN_OR_RETURN(byte_strides, ResolveInputByteStrides(input));
+
+  TF_ASSIGN_OR_RETURN(
+      std::vector<xla::ifrt::IndexDomain> index_domains,
+      sharding->IndexDomains(
+          input.shape(), xla::ifrt::SingleDeviceShardSemantics::kAllShards));
+  if (index_domains.size() <= 1) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Expected multiple index domains for partitioned/tiled sharding, but "
+        "got ",
+        index_domains.size()));
+  }
+
+  // Verify equal rank and shape across all index domains.
+  const xla::ifrt::Shape& first_shard_shape = index_domains[0].shape();
+  if (first_shard_shape.dims().size() != input.shape().dims().size()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Rank mismatch between host buffer (", input.shape().dims().size(),
+        ") and shard index domain (", first_shard_shape.dims().size(), ")"));
+  }
+  for (size_t k = 1; k < index_domains.size(); ++k) {
+    if (index_domains[k].shape() != first_shard_shape) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Unequal shard shapes across index domains are not supported: ",
+          first_shard_shape, " vs ", index_domains[k].shape()));
+    }
+  }
+
+  // Calculate partitions along each axis and verify even divisibility.
+  const int rank = input.shape().dims().size();
+  absl::InlinedVector<int64_t, 4> num_partitions_per_axis;
+  num_partitions_per_axis.reserve(rank);
+  int64_t total_num_partitions = 1;
+  for (int dim = 0; dim < rank; ++dim) {
+    int64_t target_size = first_shard_shape.dims()[dim];
+    int64_t dim_size = input.shape().dims()[dim];
+    if (target_size <= 0 || dim_size % target_size != 0) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "Only support even sharding, but input buffer dimension ", dim,
+          " of size ", dim_size, " is not evenly divisible by shard size ",
+          target_size));
+    }
+    int64_t num_partitions = dim_size / target_size;
+    num_partitions_per_axis.push_back(num_partitions);
+    total_num_partitions *= num_partitions;
+  }
+
+  absl::Span<xla::ifrt::Device* const> sharding_devices =
+      sharding->devices()->devices();
+  const int64_t num_devices = static_cast<int64_t>(sharding_devices.size());
+  if (total_num_partitions <= 0 || num_devices < total_num_partitions ||
+      num_devices % total_num_partitions != 0) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Number of devices ", sharding_devices.size(),
+        " not a multiple of number of partitions ", total_num_partitions));
+  }
+  const int64_t num_replicas = num_devices / total_num_partitions;
+
+  // Pairs each IndexDomain with its corresponding device and tracks its
+  // addressable shard index so we can sort them lexicographically by origin
+  // (from major to minor dimension) to validate global tiling and map
+  // addressable shards back into `AddressableDeviceList()` order.
+  struct IndexDomainDevice {
+    // Index domain defining the spatial sub-region and origin for this shard.
+    const xla::ifrt::IndexDomain* index_domain;
+    // Target device assigned to receive this shard.
+    xla::ifrt::Device* device;
+    // Index of `device` in `sharding->devices()->AddressableDeviceList()`, or
+    // -1 if `device` is not addressable.
+    int addressable_shard_index;
+  };
+  std::vector<IndexDomainDevice> index_domain_devices;
+  index_domain_devices.reserve(index_domains.size());
+  int num_addressable_devices = 0;
+  for (int i = 0; i < index_domains.size(); ++i) {
+    const int addressable_shard_index =
+        sharding_devices[i]->IsAddressable() ? num_addressable_devices++ : -1;
+    index_domain_devices.push_back(IndexDomainDevice{
+        .index_domain = &index_domains[i],
+        .device = sharding_devices[i],
+        .addressable_shard_index = addressable_shard_index,
+    });
+  }
+  std::sort(index_domain_devices.begin(), index_domain_devices.end(),
+            [](const IndexDomainDevice& a, const IndexDomainDevice& b) {
+              return std::lexicographical_compare(
+                  a.index_domain->origin().elements().begin(),
+                  a.index_domain->origin().elements().end(),
+                  b.index_domain->origin().elements().begin(),
+                  b.index_domain->origin().elements().end());
+            });
+
+  // Verify that the sorted IndexDomains form the exact Cartesian tile grid
+  // covering `input.shape()` with no gaps or overlaps, and that each slice
+  // appears exactly `num_replicas` times.
+  for (int64_t s = 0; s < total_num_partitions; ++s) {
+    const xla::ifrt::IndexDomain& slice_domain =
+        *index_domain_devices[s * num_replicas].index_domain;
+    const xla::ifrt::Index& slice_origin = slice_domain.origin();
+    int64_t rem = s;
+    for (int dim = rank - 1; dim >= 0; --dim) {
+      const int64_t expected_coord =
+          (rem % num_partitions_per_axis[dim]) * first_shard_shape.dims()[dim];
+      rem /= num_partitions_per_axis[dim];
+      if (slice_origin.elements()[dim] != expected_coord) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "IndexDomain ", slice_domain, " at slice ", s,
+            " has unexpected origin along dimension ", dim, ": expected ",
+            expected_coord, ", got ", slice_origin.elements()[dim]));
+      }
+    }
+    for (int64_t r = 1; r < num_replicas; ++r) {
+      if (index_domain_devices[s * num_replicas + r].index_domain->origin() !=
+          slice_origin) {
+        return absl::FailedPreconditionError(
+            "Replicas of slice do not have identical index domain origins");
+      }
+    }
+  }
+
+  if (num_addressable_devices == 0) {
+    return absl::InvalidArgumentError(
+        "Target sharding has no addressable devices.");
+  }
+
+  TF_ASSIGN_OR_RETURN(xla::PrimitiveType primitive_type,
+                      xla::ifrt::ToPrimitiveType(input.dtype()));
+  xla::Shape shard_xla_shape =
+      xla::ShapeUtil::MakeShape(primitive_type, first_shard_shape.dims());
+  std::vector<ShardTarget> shard_targets(num_addressable_devices);
+  uint8_t* base_ptr = static_cast<uint8_t*>(input.base());
+
+  for (int64_t slice_idx = 0; slice_idx < total_num_partitions; ++slice_idx) {
+    const xla::ifrt::Index& origin =
+        index_domain_devices[slice_idx * num_replicas].index_domain->origin();
+    int64_t byte_offset = 0;
+    for (int d = 0; d < origin.elements().size(); ++d) {
+      byte_offset += origin.elements()[d] * byte_strides[d];
+    }
+    HostBuffer slice_buffer(base_ptr + byte_offset, input.dtype(),
+                            first_shard_shape, byte_strides, input.owner());
+    for (int64_t r = 0; r < num_replicas; ++r) {
+      const int64_t sorted_idx = slice_idx * num_replicas + r;
+      const IndexDomainDevice& item = index_domain_devices[sorted_idx];
+      if (item.addressable_shard_index < 0) {
+        continue;
+      }
+      const bool is_last_replica = (r == num_replicas - 1);
+      shard_targets[item.addressable_shard_index] = ShardTarget{
+          .device = item.device,
+          .source_buffer =
+              is_last_replica ? std::move(slice_buffer) : slice_buffer,
+      };
+    }
+  }
+
+  return H2DTransferPlan{
+      .shard_shape = std::move(shard_xla_shape),
+      .shard_targets = std::move(shard_targets),
+      .effective_sharding = sharding,
+  };
 }
 
 // Allocates a host buffer of `size` bytes (`size > 0`) for `pjrt_device` using
@@ -249,9 +490,13 @@ TransferEntriesToDevice(
       const DeviceArenaEntry& entry = entries[coalesced_indices[i]];
       const xla::PjRtRawBufferInterface::SliceInfo& slice = coalesced_slices[i];
       uint8_t* arena_destination = host_arena.get() + slice.offset;
+      absl::Span<const int64_t> byte_strides;
+      if (entry.source_buffer.byte_strides().has_value()) {
+        byte_strides = *entry.source_buffer.byte_strides();
+      }
       TF_RETURN_IF_ERROR(common_pjrt_client->Linearize(
           absl::MakeSpan(arena_destination, slice.size),
-          entry.source_buffer.base(), entry.byte_strides, entry.on_device_shape,
+          entry.source_buffer.base(), byte_strides, entry.on_device_shape,
           /*dynamic_sizes=*/{}, memory_space));
     }
 
@@ -290,7 +535,7 @@ TransferEntriesToDevice(
         common_pjrt_client->LinearizeHostBufferInto(
             entry.source_buffer.base(), entry.on_device_shape.element_type(),
             entry.on_device_shape.dimensions(),
-            absl::MakeConstSpan(entry.byte_strides),
+            entry.source_buffer.byte_strides(),
             xla::PjRtClient::HostBufferSemantics::
                 kImmutableUntilTransferCompletes,
             [source_buffer = entry.source_buffer]() {}, entry.on_device_shape,
@@ -392,16 +637,20 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
     return std::vector<xla::ifrt::ArrayRef>();
   }
 
+  struct OutputBufferIndex {
+    int input_index;
+    size_t shard_index;
+  };
   struct DeviceBatch {
     std::vector<DeviceArenaEntry> entries;
-    std::vector<int> input_indices;
+    std::vector<OutputBufferIndex> output_indices;
   };
 
   std::vector<xla::ifrt::ArrayRef> results(inputs.size());
   absl::flat_hash_map<xla::PjRtDevice*, DeviceBatch> batches_by_device;
-  // Per-input destination PjRtBuffer slots (`shared_ptr` as required by
-  // `PjRtArray::Create`); remains null for fallback inputs.
-  std::vector<std::shared_ptr<xla::PjRtBuffer>> arena_buffers(inputs.size());
+  // Per-input destination PjRtBuffer shard lists; remains empty for fallback
+  // inputs.
+  std::vector<xla::ifrt::PjRtArray::PjRtBuffers> arena_buffers(inputs.size());
   std::vector<xla::ifrt::ShardingRef> effective_shardings(inputs.size());
   std::vector<int> fallback_input_indices;
   fallback_input_indices.reserve(inputs.size());
@@ -416,7 +665,7 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
           absl::StrCat("Input sharding at index ", i, " is null."));
     }
 
-    std::optional<xla::ifrt::ShardingRef> single_device_sharding;
+    std::optional<xla::ifrt::ShardingRef> unpartitioned_sharding;
     if (const xla::ifrt::SingleDeviceSharding* ifrt_single_device_sharding =
             xla::ifrt::dyn_cast<const xla::ifrt::SingleDeviceSharding>(
                 sharding.get())) {
@@ -424,7 +673,7 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
         return absl::InvalidArgumentError(
             "SingleDeviceSharding has no target devices.");
       }
-      single_device_sharding = sharding;
+      unpartitioned_sharding = sharding;
     } else {
       const xla::ifrt::HloSharding* ifrt_hlo_sharding =
           xla::ifrt::dyn_cast<const xla::ifrt::HloSharding>(sharding.get());
@@ -437,72 +686,68 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
 
       if (hlo_sharding.IsSingleDevice()) {
         TF_ASSIGN_OR_RETURN(
-            single_device_sharding,
+            unpartitioned_sharding,
             ResolveSingleDeviceHloSharding(hlo_sharding,
                                            sharding->memory_kind(), client_));
       } else if (hlo_sharding.IsReplicated()) {
-        // TODO: Support replicated sharding in
-        // ArenaH2DTransferExecutor.
-      } else if (hlo_sharding.IsTiled()) {
-        // TODO: Support tiled sharding in
-        // ArenaH2DTransferExecutor.
-      } else {
+        if (sharding->devices()->devices().empty()) {
+          return absl::InvalidArgumentError(
+              "Replicated sharding has no target devices.");
+        }
+        unpartitioned_sharding = sharding;
+      } else if (!hlo_sharding.IsTiled()) {
         return absl::UnimplementedError(absl::StrCat(
             "Only support MAXIMAL, OTHER or REPLICATED, but got sharding : ",
             hlo_sharding.ToString()));
       }
     }
 
-    if (!single_device_sharding.has_value() ||
-        !IsArenaEligibleInput(inputs[i], sharding->memory_kind())) {
+    if (!IsArenaEligibleInput(inputs[i], sharding->memory_kind())) {
       fallback_input_indices.push_back(i);
       continue;
     }
-    TF_RETURN_IF_ERROR(ValidateInputByteStrides(inputs[i]));
-
-    xla::ifrt::Device* target_device =
-        (*single_device_sharding)->devices()->devices()[0];
-    xla::ifrt::PjRtCompatibleDevice* pjrt_compatible_device =
-        xla::ifrt::dyn_cast_or_null<xla::ifrt::PjRtCompatibleDevice>(
-            target_device);
-    if (!pjrt_compatible_device || !pjrt_compatible_device->pjrt_device()) {
-      return absl::InternalError("Target device is not PJRT compatible.");
-    }
-    xla::PjRtDevice* pjrt_device = pjrt_compatible_device->pjrt_device();
-    TF_ASSIGN_OR_RETURN(xla::PjRtMemorySpace * memory_space,
-                        pjrt_device->default_memory_space());
-
-    TF_ASSIGN_OR_RETURN(xla::PrimitiveType primitive_type,
-                        xla::ifrt::ToPrimitiveType(inputs[i].dtype()));
-    xla::Shape host_shape =
-        xla::ShapeUtil::MakeShape(primitive_type, inputs[i].shape().dims());
-    absl::InlinedVector<int64_t, 4> byte_strides;
-    if (inputs[i].byte_strides().has_value()) {
-      byte_strides = *inputs[i].byte_strides();
-    } else {
-      byte_strides.resize(inputs[i].shape().dims().size());
-      TF_RETURN_IF_ERROR(xla::ShapeUtil::UnpackedByteStrides(
-          host_shape, absl::MakeSpan(byte_strides)));
-    }
 
     TF_ASSIGN_OR_RETURN(
-        xla::Shape on_device_shape,
-        common_pjrt_client_->MakeDefaultShapeForMemorySpace(
-            memory_space, host_shape,
-            host_shape.has_layout() ? &host_shape.layout() : nullptr));
-    TF_ASSIGN_OR_RETURN(int64_t on_device_bytes,
-                        common_pjrt_client_->GetOnDeviceBytesCount(
-                            memory_space, on_device_shape));
+        H2DTransferPlan transfer_plan,
+        unpartitioned_sharding.has_value()
+            ? MakeUnpartitionedTransferPlan(inputs[i],
+                                            *std::move(unpartitioned_sharding))
+            : GetShardedTransferPlan(inputs[i], sharding));
 
-    effective_shardings[i] = *std::move(single_device_sharding);
-    DeviceBatch& batch = batches_by_device[pjrt_device];
-    batch.entries.push_back(DeviceArenaEntry{
-        .on_device_shape = std::move(on_device_shape),
-        .on_device_bytes = on_device_bytes,
-        .byte_strides = std::move(byte_strides),
-        .source_buffer = inputs[i],
-    });
-    batch.input_indices.push_back(i);
+    effective_shardings[i] = std::move(transfer_plan.effective_sharding);
+    arena_buffers[i].resize(transfer_plan.shard_targets.size());
+
+    for (size_t k = 0; k < transfer_plan.shard_targets.size(); ++k) {
+      ShardTarget& target = transfer_plan.shard_targets[k];
+      xla::ifrt::PjRtCompatibleDevice* pjrt_compatible_device =
+          xla::ifrt::dyn_cast_or_null<xla::ifrt::PjRtCompatibleDevice>(
+              target.device);
+      if (!pjrt_compatible_device || !pjrt_compatible_device->pjrt_device()) {
+        return absl::InternalError("Target device is not PJRT compatible.");
+      }
+      xla::PjRtDevice* pjrt_device = pjrt_compatible_device->pjrt_device();
+      TF_ASSIGN_OR_RETURN(xla::PjRtMemorySpace * memory_space,
+                          pjrt_device->default_memory_space());
+      TF_ASSIGN_OR_RETURN(
+          xla::Shape on_device_shape,
+          common_pjrt_client_->MakeDefaultShapeForMemorySpace(
+              memory_space, transfer_plan.shard_shape,
+              transfer_plan.shard_shape.has_layout()
+                  ? &transfer_plan.shard_shape.layout()
+                  : nullptr));
+      TF_ASSIGN_OR_RETURN(int64_t on_device_bytes,
+                          common_pjrt_client_->GetOnDeviceBytesCount(
+                              memory_space, on_device_shape));
+
+      DeviceBatch& batch = batches_by_device[pjrt_device];
+      batch.entries.push_back(DeviceArenaEntry{
+          .on_device_shape = std::move(on_device_shape),
+          .on_device_bytes = on_device_bytes,
+          .source_buffer = std::move(target.source_buffer),
+      });
+      batch.output_indices.push_back(
+          OutputBufferIndex{.input_index = i, .shard_index = k});
+    }
   }
 
   // Phase 2: Execute per-device arena allocations, linearization, and async
@@ -515,22 +760,22 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
             options_.individual_transfer_threshold_in_bytes, pjrt_device,
             std::move(batch.entries)));
     for (size_t b = 0; b < device_buffers.size(); ++b) {
-      arena_buffers[batch.input_indices[b]] = std::move(device_buffers[b]);
+      const OutputBufferIndex& output_index = batch.output_indices[b];
+      arena_buffers[output_index.input_index][output_index.shard_index] =
+          std::move(device_buffers[b]);
     }
   }
 
   // Phase 3: Assemble IFRT Arrays for all arena-transferred inputs.
   for (int i = 0; i < inputs.size(); ++i) {
-    if (arena_buffers[i] == nullptr) {
+    if (arena_buffers[i].empty()) {
       continue;
     }
-    xla::ifrt::PjRtArray::PjRtBuffers pjrt_buffers = {
-        std::move(arena_buffers[i])};
     TF_ASSIGN_OR_RETURN(
         tsl::RCReference<xla::ifrt::PjRtArray> array,
         xla::ifrt::PjRtArray::Create(
             client_, inputs[i].dtype(), inputs[i].shape(),
-            effective_shardings[i], std::move(pjrt_buffers),
+            effective_shardings[i], std::move(arena_buffers[i]),
             /*layout=*/std::shared_ptr<const xla::PjRtLayout>()));
     results[i] = tsl::RCReference<xla::ifrt::Array>(std::move(array));
   }
