@@ -74,6 +74,8 @@ struct RunContext {
   absl::flat_hash_map<std::string, xla::ifrt::ArrayRef>
       preallocated_output_arrays;
   absl::flat_hash_map<std::string, HostBuffer> preallocated_output_host_buffers;
+  // GPU execution priority of the request. CUDA default priority is 0.
+  int32_t execution_priority = 0;
 
   static RunContext Create(const RunOptions& run_options,
                            std::vector<Placement> resolved_placements = {},
@@ -87,7 +89,8 @@ struct RunContext {
         .output_placement_map = run_options.output_placement_map,
         .preallocated_output_arrays = run_options.preallocated_output_arrays,
         .preallocated_output_host_buffers =
-            run_options.preallocated_output_host_buffers};
+            run_options.preallocated_output_host_buffers,
+        .execution_priority = run_options.execution_priority};
   }
 };
 

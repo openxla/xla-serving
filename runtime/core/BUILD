@@ -347,6 +347,7 @@ cc_library(
         "@xla//xla/pjrt:transpose",
         "@xla//xla/python:version",
         "@xla//xla/python/ifrt",
+        "@xla//xla/python/ifrt:attribute_map",
         "@xla//xla/python/pjrt_ifrt",
         "@xla//xla/python/pjrt_ifrt:pjrt_dtype",
         "@xla//xla/runtime:chip_id",
