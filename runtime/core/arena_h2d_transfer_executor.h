@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -45,6 +46,14 @@ namespace xla_serving {
 // tensors through a host arena into a single H2D transfer by default, and
 // transfers tensors above a configured byte threshold individually into
 // aligned slices of the device arena.
+//
+// An input with fewer rows than its static shape (`static_shapes` in
+// `ExecuteTransfer`) is transferred with dynamic DMA: its slice of the device
+// arena is sized for the static shape, and a transfer of its own copies its
+// rows to the front of the slice. The rest of the slice is left uninitialized.
+// Such an input is never coalesced, whatever its size. This needs a
+// single-device sharding. `PlanDynamicDmaTransfer()` in dynamic_dma_utils.h
+// lists what it needs of the input and of the layout of the static shape.
 class ArenaH2DTransferExecutor : public H2DTransferExecutor {
  public:
   struct Options {
@@ -68,7 +77,9 @@ class ArenaH2DTransferExecutor : public H2DTransferExecutor {
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const HostBuffer> inputs,
-      absl::Span<const xla::ifrt::ShardingRef> input_shardings) const override;
+      absl::Span<const xla::ifrt::ShardingRef> input_shardings,
+      absl::Span<const std::optional<StaticShape>> static_shapes)
+      const override;
 
  private:
   ArenaH2DTransferExecutor(
