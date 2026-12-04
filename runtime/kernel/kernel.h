@@ -23,6 +23,7 @@
 #include "absl/base/attributes.h"  // from @abseil-cpp
 #include "absl/base/thread_annotations.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
+#include "absl/container/flat_hash_set.h"  // from @abseil-cpp
 #include "absl/functional/any_invocable.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
@@ -70,6 +71,12 @@ class Kernel {
     // concrete kernel implementation. Kernel's implementation is expected to
     // use `inputs` above.
     absl::flat_hash_map<std::string, Value> named_values;
+    // Output keys already produced by kernels during this execution, allowing
+    // kernel outputs to shadow pipeline inputs in `named_values` while still
+    // rejecting duplicate output keys across kernels.
+    // `produced_output_keys` is for orchestration purpose and should NOT be
+    // used by concrete kernel implementations.
+    absl::flat_hash_set<std::string> produced_output_keys;
     // `extended_inputs` is only used by batching kernel when streaming is
     // enabled. DO NOT USE IT IN OTHER CASES.
     std::vector<Value> extended_inputs;
