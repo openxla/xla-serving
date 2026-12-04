@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -35,7 +34,6 @@
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/str_cat.h"  // from @abseil-cpp
-#include "absl/strings/str_join.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
 #include "unsupported/Eigen/CXX11/Tensor"
 #include "runtime/core/allocator.h"  // from @xla_serving
@@ -234,54 +232,56 @@ absl::StatusOr<int> VerifyIndexDomainsAndGetReplicas(
     unique_index_domains.push_back(index_domain);
   }
 
-  // Verify that distances of between origins of neighbouring `IndexDomain`
-  // bounded by shape. Note that unique_indexx_domains are already in sorted
-  // order.
-  auto prev_iter = unique_index_domains.begin();
-  auto next_iter = unique_index_domains.begin() + 1;
-  const auto& bounded_box = first_index_domain->shape();
-  while (prev_iter != unique_index_domains.end() &&
-         next_iter != unique_index_domains.end()) {
-    const absl::Span<const int64_t> prev_origin =
-        prev_iter->origin().elements();
-    const absl::Span<const int64_t> next_origin =
-        next_iter->origin().elements();
-    absl::InlinedVector<int64_t, 6> offset(bounded_box.dims().size());
-    for (int dim = 0; dim < bounded_box.dims().size(); ++dim) {
-      offset[dim] = next_origin[dim] - prev_origin[dim];
+  // Verify even divisibility along each axis and that the sorted unique
+  // IndexDomains form the exact Cartesian tile grid covering
+  // `host_buffer_shape` with no gaps or overlaps.
+  const xla::ifrt::Shape& shard_shape = first_index_domain->shape();
+  const int rank = host_buffer_shape.dims().size();
+  const int64_t num_unique_domains =
+      static_cast<int64_t>(unique_index_domains.size());
+  absl::InlinedVector<int64_t, 6> num_partitions_per_axis;
+  num_partitions_per_axis.reserve(rank);
+  int64_t total_num_partitions = 1;
+  for (int dim = 0; dim < rank; ++dim) {
+    const int64_t shard_size = shard_shape.dims()[dim];
+    const int64_t dim_size = host_buffer_shape.dims()[dim];
+    if (dim_size <= 0 || shard_size <= 0 || dim_size % shard_size != 0) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "Only support even sharding, but input buffer shape ",
+          host_buffer_shape, " not evenly splittable to ", shard_shape));
     }
-    for (int dim = 0; dim < bounded_box.dims().size(); ++dim) {
-      if (std::abs(offset[dim]) != bounded_box.dims()[dim] &&
-          offset[dim] != 0) {
+    const int64_t num_partitions = dim_size / shard_size;
+    if (num_partitions > num_unique_domains / total_num_partitions) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "Not enough unique index domains (", num_unique_domains,
+          ") to cover ", host_buffer_shape, " with shard shape ", shard_shape));
+    }
+    num_partitions_per_axis.push_back(num_partitions);
+    total_num_partitions *= num_partitions;
+  }
+
+  if (num_unique_domains != total_num_partitions) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Expected ", total_num_partitions, " unique index domains to cover ",
+        host_buffer_shape, " with shard shape ", shard_shape, ", but got ",
+        num_unique_domains));
+  }
+
+  for (int64_t s = 0; s < total_num_partitions; ++s) {
+    const xla::ifrt::IndexDomain& domain = unique_index_domains[s];
+    const absl::Span<const int64_t> origin = domain.origin().elements();
+    int64_t rem = s;
+    for (int dim = rank - 1; dim >= 0; --dim) {
+      const int64_t expected_coord =
+          (rem % num_partitions_per_axis[dim]) * shard_shape.dims()[dim];
+      rem /= num_partitions_per_axis[dim];
+      if (origin[dim] != expected_coord) {
         return absl::FailedPreconditionError(absl::StrCat(
-            "IndexDomains should not have gap or overlap, but got ", *prev_iter,
-            " and ", *next_iter, " that have offset of [",
-            absl::StrJoin(offset, ","), "]"));
+            "IndexDomain ", domain, " at slice ", s,
+            " has unexpected origin along dimension ", dim, ": expected ",
+            expected_coord, ", got ", origin[dim]));
       }
     }
-    prev_iter = next_iter;
-    next_iter++;
-  }
-
-  // Verify the last `IndexDomain`'s upper end of the bound matches with the
-  // HostBuffer shape. Together with the above check, this provides an
-  // approximation to the following two assumptions:
-  // 1. the union of all IndexDomain covers the entire global shape array with
-  // no gaps.
-  // 2. no two index_domain have any overlap.
-  std::vector<int64_t> bounded_shape;
-  const auto& last_index_domain = unique_index_domains.back();
-  bounded_shape.reserve(last_index_domain.shape().dims().size());
-  for (int d = 0; d < last_index_domain.shape().dims().size(); ++d) {
-    bounded_shape.push_back(last_index_domain.origin().elements()[d] +
-                            last_index_domain.shape().dims()[d]);
-  }
-
-  if (xla::ifrt::Shape(bounded_shape) !=
-      xla::ifrt::Shape(host_buffer_shape.dims())) {
-    return absl::FailedPreconditionError(absl::StrCat(
-        "IndexDomain ", last_index_domain,
-        " does not overlap with HostBuffer shape ", host_buffer_shape));
   }
 
   return num_replicas;
