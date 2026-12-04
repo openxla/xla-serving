@@ -28,14 +28,18 @@
 #include "absl/strings/str_cat.h"  // from @abseil-cpp
 #include "absl/time/clock.h"  // from @abseil-cpp
 #include "absl/time/time.h"  // from @abseil-cpp
+#include "runtime/core/flat_signature.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/host_buffer_matcher.h"  // from @xla_serving
 #include "runtime/core/host_buffer_test_utils.h"  // from @xla_serving
+#include "runtime/core/stablehlo_utils.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "runtime/core/value_matcher.h"  // from @xla_serving
 #include "runtime/kernel/kernel_builder_constants.h"  // from @xla_serving
 #include "runtime/kernel/kernel_builder_context.h"  // from @xla_serving
 #include "runtime/kernel/kernel_io_data_type.h"  // from @xla_serving
+#include "xla/hlo/ir/hlo_sharding.h"  // from @xla
+#include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/tsl/concurrency/future.h"  // from @xla
 #include "xla/tsl/lib/core/status_test_util.h"  // from @xla
 #include "xla/tsl/platform/env.h"  // from @xla
@@ -47,6 +51,88 @@ namespace {
 
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
+using ::testing::Pair;
+using ::testing::UnorderedElementsAre;
+
+std::unique_ptr<FlatSignature> MakeNamedSignature(
+    const std::vector<std::string>& names) {
+  ArgSpec arg_spec{.dtype = xla::ifrt::DType(xla::ifrt::DType::kS32),
+                   .shape = {1},
+                   .sharding = xla::HloSharding::Replicate()};
+  std::vector<MetaArgSpec> specs;
+  specs.reserve(names.size());
+  for (const std::string& name : names) {
+    specs.push_back(MetaArgSpec{.spec = arg_spec, .name = name});
+  }
+  return std::make_unique<FlatSignature>(std::move(specs));
+}
+
+void IncrementInputs(Kernel::ExecuteContext& context) {
+  context.outputs.clear();
+  for (const Value& input : context.inputs) {
+    int value = input.Get<HostBuffer>().flat<int>()(0);
+    context.outputs.push_back(Value(AsHostBuffer<int>(value + 1)));
+  }
+}
+
+class IncrementNamedKernel : public CancellableKernel {
+ public:
+  IncrementNamedKernel(std::vector<std::string> input_names,
+                       std::vector<std::string> output_names)
+      : CancellableKernel(MakeNamedSignature(input_names),
+                          MakeNamedSignature(output_names)) {}
+
+  std::string Name() const override { return "IncrementNamedKernel"; }
+
+  Kernel::IODataTypes GetIODataTypes() const override {
+    return {.input = KernelIODataType::kHostBuffer,
+            .output = KernelIODataType::kHostBuffer};
+  }
+
+  int GetNumInputs() const override {
+    return static_cast<int>(input_signature_->specs().size());
+  }
+
+  int GetNumOutputs() const override {
+    return static_cast<int>(output_signature_->specs().size());
+  }
+
+ private:
+  absl::Status RunInternal(ExecuteContext& context) override {
+    IncrementInputs(context);
+    return absl::OkStatus();
+  }
+};
+
+class IncrementNamedAsyncKernel : public CancellableAsyncKernel {
+ public:
+  IncrementNamedAsyncKernel(std::vector<std::string> input_names,
+                            std::vector<std::string> output_names)
+      : CancellableAsyncKernel(MakeNamedSignature(input_names),
+                               MakeNamedSignature(output_names)) {}
+
+  std::string Name() const override { return "IncrementNamedAsyncKernel"; }
+
+  Kernel::IODataTypes GetIODataTypes() const override {
+    return {.input = KernelIODataType::kHostBuffer,
+            .output = KernelIODataType::kHostBuffer};
+  }
+
+  int GetNumInputs() const override {
+    return static_cast<int>(input_signature_->specs().size());
+  }
+
+  int GetNumOutputs() const override {
+    return static_cast<int>(output_signature_->specs().size());
+  }
+
+ private:
+  tsl::Future<> RunAsyncInternal(ExecuteContext& context) override {
+    IncrementInputs(context);
+    return tsl::Future<>(absl::OkStatus());
+  }
+};
 
 class TestKernel : public CancellableKernel {
  public:
@@ -306,6 +392,65 @@ TEST(AsyncKernelTest, RunAsyncReturnsCancelledWhenCancelled) {
   tsl::Future<> output_future = async_kernel->RunAsync(execute_context);
   EXPECT_TRUE(output_future.IsKnownReady());
   EXPECT_THAT(output_future.Await(), StatusIs(absl::StatusCode::kCancelled));
+}
+
+TEST(KernelTest, NamedOutputShadowsPipelineInput) {
+  IncrementNamedKernel kernel({"x"}, {"x"});
+  Kernel::ExecuteContext execute_context;
+  execute_context.named_values.emplace("x", Value(AsHostBuffer<int>(1)));
+
+  TF_ASSERT_OK(kernel.Run(execute_context));
+  EXPECT_THAT(execute_context.named_values,
+              UnorderedElementsAre(Pair(
+                  "x", ValueOfType<HostBuffer>(
+                           HostBufferEq(AsHostBuffer<int>(2))))));
+}
+
+TEST(KernelTest, DuplicateNamedOutputWithinKernelFails) {
+  IncrementNamedKernel kernel({"x", "y"}, {"out", "out"});
+  Kernel::ExecuteContext execute_context;
+  execute_context.named_values.emplace("x", Value(AsHostBuffer<int>(1)));
+  execute_context.named_values.emplace("y", Value(AsHostBuffer<int>(2)));
+
+  EXPECT_THAT(kernel.Run(execute_context),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Duplicate output key: out")));
+}
+
+TEST(KernelTest, DuplicateNamedOutputAcrossKernelsFails) {
+  IncrementNamedKernel first({"x"}, {"x"});
+  IncrementNamedKernel second({"x"}, {"x"});
+  Kernel::ExecuteContext execute_context;
+  execute_context.named_values.emplace("x", Value(AsHostBuffer<int>(1)));
+
+  TF_ASSERT_OK(first.Run(execute_context));
+  EXPECT_THAT(second.Run(execute_context),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Duplicate output key: x")));
+}
+
+TEST(AsyncKernelTest, NamedOutputShadowsPipelineInput) {
+  IncrementNamedAsyncKernel kernel({"x"}, {"x"});
+  Kernel::ExecuteContext execute_context;
+  execute_context.named_values.emplace("x", Value(AsHostBuffer<int>(1)));
+
+  TF_ASSERT_OK(kernel.RunAsync(execute_context).Await());
+  EXPECT_THAT(execute_context.named_values,
+              UnorderedElementsAre(Pair(
+                  "x", ValueOfType<HostBuffer>(
+                           HostBufferEq(AsHostBuffer<int>(2))))));
+}
+
+TEST(AsyncKernelTest, DuplicateNamedOutputAcrossKernelsFails) {
+  IncrementNamedAsyncKernel first({"x"}, {"x"});
+  IncrementNamedAsyncKernel second({"x"}, {"x"});
+  Kernel::ExecuteContext execute_context;
+  execute_context.named_values.emplace("x", Value(AsHostBuffer<int>(1)));
+
+  TF_ASSERT_OK(first.RunAsync(execute_context).Await());
+  EXPECT_THAT(second.RunAsync(execute_context).Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Duplicate output key: x")));
 }
 
 }  // namespace
