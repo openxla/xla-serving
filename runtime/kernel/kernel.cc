@@ -14,13 +14,13 @@
 
 #include "runtime/kernel/kernel.h"  // from @xla_serving
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/no_destructor.h"  // from @abseil-cpp
-#include "absl/container/flat_hash_map.h"  // from @abseil-cpp
 #include "absl/functional/any_invocable.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
@@ -31,12 +31,39 @@
 #include "runtime/core/flat_signature.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "runtime/kernel/kernel_builder_context.h"  // from @xla_serving
-#include "xla/pjrt/pjrt_future.h"  // from @xla
 #include "xla/tsl/concurrency/future.h"  // from @xla
 #include "xla/tsl/platform/errors.h"  // from @xla
-#include "xla/tsl/platform/statusor.h"  // from @xla
 
 namespace xla_serving {
+namespace {
+
+absl::Status MergeNamedOutputs(const FlatSignature& output_signature,
+                               Kernel::ExecuteContext& context) {
+  if (!output_signature.IsAllSpecWithName()) {
+    return absl::FailedPreconditionError(
+        "Some specs have no names. Cannot unflatten to a map.");
+  }
+  const std::vector<MetaArgSpec>& specs = output_signature.specs();
+  if (context.outputs.size() != specs.size()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("The size of values ", context.outputs.size(),
+                     " is not equal to the size of specs ", specs.size()));
+  }
+  context.produced_output_keys.reserve(context.produced_output_keys.size() +
+                                       specs.size());
+  for (size_t i = 0; i < specs.size(); ++i) {
+    const std::string& key = *specs[i].name;
+    if (!context.produced_output_keys.insert(key).second) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Duplicate output key: ", key));
+    }
+    context.named_values.insert_or_assign(key, std::move(context.outputs[i]));
+  }
+  context.outputs.clear();
+  return absl::OkStatus();
+}
+
+}  // namespace
 
 absl::Status CancellableKernel::Run(ExecuteContext& context) {
   if (context.run_context.cancellation_context.IsCancelled()) {
@@ -62,15 +89,7 @@ absl::Status CancellableKernel::Run(ExecuteContext& context) {
   if (!status.ok()) return status;
 
   if (inputs_flattened && output_signature_ != nullptr) {
-    TF_ASSIGN_OR_RETURN(auto map,
-                        output_signature_->UnflattenToMap(context.outputs));
-    for (auto& [key, value] : map) {
-      if (!context.named_values.insert({key, std::move(value)}).second) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("Duplicate output key: ", key));
-      }
-    }
-    context.outputs.clear();
+    TF_RETURN_IF_ERROR(MergeNamedOutputs(*output_signature_, context));
   }
 
   return absl::OkStatus();
@@ -97,17 +116,9 @@ tsl::Future<> CancellableAsyncKernel::RunAsync(ExecuteContext& context) {
                      keep_alive = std::move(flat_inputs)]() -> absl::Status {
     if (inputs_flattened) {
       context.inputs = absl::Span<const Value>();
-    }
-    if (inputs_flattened && output_signature_ != nullptr) {
-      auto map = output_signature_->UnflattenToMap(context.outputs);
-      if (!map.ok()) return map.status();
-      for (auto& [key, value] : *map) {
-        if (!context.named_values.insert({key, std::move(value)}).second) {
-          return absl::InvalidArgumentError(
-              absl::StrCat("Duplicate output key: ", key));
-        }
+      if (output_signature_ != nullptr) {
+        return MergeNamedOutputs(*output_signature_, context);
       }
-      context.outputs.clear();
     }
     return absl::OkStatus();
   });
