@@ -16,6 +16,7 @@
 // coverage.
 #include "runtime/kernel/batching/batch_runner_op.h"  // from @xla_serving
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -27,6 +28,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/container/flat_hash_map.h"  // from @abseil-cpp
 #include "absl/flags/flag.h"  // from @abseil-cpp
 #include "absl/log/log.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
@@ -35,6 +37,7 @@
 #include "absl/strings/string_view.h"  // from @abseil-cpp
 #include "absl/synchronization/blocking_counter.h"  // from @abseil-cpp
 #include "absl/synchronization/mutex.h"  // from @abseil-cpp
+#include "absl/synchronization/notification.h"  // from @abseil-cpp
 #include "absl/time/time.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
 #include "runtime/core/allocator.h"  // from @xla_serving
@@ -1763,6 +1766,483 @@ TEST(BatchRunnerOpIdentityKernelTest,
                 ElementsAre(ValueOfType<HostBuffer>(
                     HostBufferEq(valid_inputs[0].Get<HostBuffer>()))));
   }
+}
+
+class PipelinedMockStageKernel : public CancellableKernel {
+ public:
+  using StageFn =
+      std::function<absl::Status(const ExecuteContext&, std::vector<Value>&)>;
+
+  PipelinedMockStageKernel(std::string name,
+                           std::unique_ptr<FlatSignature> input_signature,
+                           std::unique_ptr<FlatSignature> output_signature,
+                           StageFn stage_fn)
+      : CancellableKernel(std::move(input_signature),
+                          std::move(output_signature)),
+        name_(std::move(name)),
+        stage_fn_(std::move(stage_fn)) {}
+
+  std::string Name() const override { return name_; }
+  int GetNumInputs() const override {
+    return static_cast<int>(input_signature()->specs().size());
+  }
+  int GetNumOutputs() const override {
+    return static_cast<int>(output_signature()->specs().size());
+  }
+  IODataTypes GetIODataTypes() const override {
+    return {.input = KernelIODataType::kHostBuffer,
+            .output = KernelIODataType::kHostBuffer};
+  }
+
+ private:
+  absl::Status RunInternal(ExecuteContext& context) override {
+    return stage_fn_(context, context.outputs);
+  }
+
+  std::string name_;
+  StageFn stage_fn_;
+};
+
+MetaArgSpec NamedF32Spec(std::string name) {
+  return MetaArgSpec{
+      .spec = {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+               .sharding = xla::HloSharding::Replicate()},
+      .name = std::move(name),
+  };
+}
+
+MetaArgSpec NamedS32Spec(std::string name) {
+  return MetaArgSpec{
+      .spec = {.dtype = xla::ifrt::DType(xla::ifrt::DType::kS32),
+               .sharding = xla::HloSharding::Replicate()},
+      .name = std::move(name),
+  };
+}
+
+TEST(BatchRunnerOpPipeliningTest, MultiKernelKeywordGraphPipelinesCorrectly) {
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "kw_batch_pool", 4);
+
+  auto stage0 = std::make_unique<PipelinedMockStageKernel>(
+      "stage0",
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedF32Spec("a"), NamedF32Spec("b")}),
+      std::make_unique<FlatSignature>(std::vector<MetaArgSpec>{
+          NamedF32Spec("mid"), NamedF32Spec("aux_out")}),
+      [](const Kernel::ExecuteContext& ctx, std::vector<Value>& outputs) {
+        const HostBuffer& a = ctx.inputs[0].Get<HostBuffer>();
+        const HostBuffer& b = ctx.inputs[1].Get<HostBuffer>();
+        const int64_t batch_size = a.shape().dims()[0];
+        // Internal intermediate has shape [B, 2] to ensure it is not exported
+        // as a [B, 1] HostBuffer output of BatchRunnerOp.
+        HostBuffer mid(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                       xla::ifrt::Shape({batch_size, 2}));
+        HostBuffer aux_out(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                           xla::ifrt::Shape({batch_size, 1}));
+        for (int64_t i = 0; i < batch_size; ++i) {
+          float sum = a.flat<float>()(i) + b.flat<float>()(i);
+          mid.flat<float>()(2 * i) = sum;
+          mid.flat<float>()(2 * i + 1) = sum * 10.0f;
+          aux_out.flat<float>()(i) = a.flat<float>()(i) * 2.0f;
+        }
+        outputs.push_back(Value(std::move(mid)));
+        outputs.push_back(Value(std::move(aux_out)));
+        return absl::OkStatus();
+      });
+
+  auto stage1 = std::make_unique<PipelinedMockStageKernel>(
+      "stage1",
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedF32Spec("mid"), NamedF32Spec("c")}),
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedF32Spec("final_out")}),
+      [](const Kernel::ExecuteContext& ctx, std::vector<Value>& outputs) {
+        const HostBuffer& mid = ctx.inputs[0].Get<HostBuffer>();
+        const HostBuffer& c = ctx.inputs[1].Get<HostBuffer>();
+        const int64_t batch_size = c.shape().dims()[0];
+        HostBuffer final_out(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                             xla::ifrt::Shape({batch_size, 1}));
+        for (int64_t i = 0; i < batch_size; ++i) {
+          final_out.flat<float>()(i) =
+              mid.flat<float>()(2 * i) + c.flat<float>()(i);
+        }
+        outputs.push_back(Value(std::move(final_out)));
+        return absl::OkStatus();
+      });
+
+  std::vector<std::unique_ptr<Kernel>> batched_graph;
+  batched_graph.push_back(std::move(stage0));
+  batched_graph.push_back(std::move(stage1));
+
+  BatchRunnerOpOptions options{
+      .input_signature = {NamedF32Spec("a"), NamedF32Spec("b"),
+                          NamedF32Spec("c")},
+      .output_signature = {NamedF32Spec("aux_out"), NamedF32Spec("final_out")},
+      .keyword_arguments_based = true,
+      .num_batch_threads = 2,
+      .max_enqueued_batches = 4,
+      .max_batch_size = 2,
+      .batch_timeout_micros = 50000,
+      .allowed_batch_sizes = {2},
+      .allocator = DefaultAllocator::GetInstance(),
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Kernel> batch_runner_op,
+      CreateBatchRunnerOp(std::move(batched_graph), options, &thread_pool));
+  EXPECT_EQ(batch_runner_op->GetNumInputs(), 3);
+  EXPECT_EQ(batch_runner_op->GetNumOutputs(), 2);
+
+  auto* async_runner =
+      dynamic_cast<CancellableAsyncKernel*>(batch_runner_op.get());
+  ASSERT_NE(async_runner, nullptr);
+
+  Kernel::ExecuteContext ctx1;
+  ctx1.named_values = {
+      {"a", Value(AsHostBuffer<float>({1.0f}, xla::ifrt::Shape({1, 1})))},
+      {"b", Value(AsHostBuffer<float>({2.0f}, xla::ifrt::Shape({1, 1})))},
+      {"c", Value(AsHostBuffer<float>({10.0f}, xla::ifrt::Shape({1, 1})))},
+  };
+  Kernel::ExecuteContext ctx2;
+  ctx2.named_values = {
+      {"a", Value(AsHostBuffer<float>({3.0f}, xla::ifrt::Shape({1, 1})))},
+      {"b", Value(AsHostBuffer<float>({4.0f}, xla::ifrt::Shape({1, 1})))},
+      {"c", Value(AsHostBuffer<float>({20.0f}, xla::ifrt::Shape({1, 1})))},
+  };
+
+  tsl::Future<> f1 = async_runner->RunAsync(ctx1);
+  tsl::Future<> f2 = async_runner->RunAsync(ctx2);
+  TF_ASSERT_OK(f1.Await());
+  TF_ASSERT_OK(f2.Await());
+
+  EXPECT_THAT(
+      ctx1.named_values.at("aux_out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<float>({2.0f}, xla::ifrt::Shape({1, 1}))));
+  EXPECT_THAT(
+      ctx1.named_values.at("final_out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<float>({13.0f}, xla::ifrt::Shape({1, 1}))));
+  EXPECT_THAT(
+      ctx2.named_values.at("aux_out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<float>({6.0f}, xla::ifrt::Shape({1, 1}))));
+  EXPECT_THAT(
+      ctx2.named_values.at("final_out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<float>({27.0f}, xla::ifrt::Shape({1, 1}))));
+}
+
+std::unique_ptr<Kernel> MakeTagStage0(absl::Notification* b0_in_s0_exec,
+                                      absl::Notification* allow_b0_s0_exec,
+                                      absl::Notification* b1_done_s0) {
+  return std::make_unique<PipelinedMockStageKernel>(
+      "stage0",
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("tag")}),
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("s0_out")}),
+      [b0_in_s0_exec, allow_b0_s0_exec, b1_done_s0](
+          const Kernel::ExecuteContext& ctx, std::vector<Value>& outputs) {
+        const int32_t tag = ctx.inputs[0].Get<HostBuffer>().flat<int32_t>()(0);
+        if (ctx.run_context.before_device_enqueue) {
+          ctx.run_context.before_device_enqueue();
+        }
+        if (tag == 0) {
+          b0_in_s0_exec->Notify();
+          allow_b0_s0_exec->WaitForNotification();
+        }
+        outputs.push_back(
+            Value(AsHostBuffer<int32_t>({tag}, xla::ifrt::Shape({1, 1}))));
+        if (ctx.run_context.on_device_enqueued) {
+          ctx.run_context.on_device_enqueued();
+        }
+        if (tag == 1) {
+          b1_done_s0->Notify();
+        }
+        return absl::OkStatus();
+      });
+}
+
+BatchRunnerOpOptions MakeTagFifoBatchOptions() {
+  return BatchRunnerOpOptions{
+      .input_signature = {NamedS32Spec("tag")},
+      .output_signature = {NamedS32Spec("out")},
+      .keyword_arguments_based = true,
+      .num_batch_threads = 2,
+      .max_enqueued_batches = 4,
+      .max_batch_size = 1,
+      .batch_timeout_micros = 1000,
+      .allowed_batch_sizes = {1},
+      .allocator = DefaultAllocator::GetInstance(),
+  };
+}
+
+TEST(BatchRunnerOpPipeliningTest,
+     MultiKernelFifoTicketLockAllowsOffLockH2DAndPreservesOrder) {
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "fifo_batch_pool",
+                                      4);
+
+  absl::Notification b0_in_s0_exec;
+  absl::Notification allow_b0_s0_exec;
+  absl::Notification b0_in_s1_h2d;
+  absl::Notification allow_b0_s1_h2d;
+  absl::Notification b1_done_s0;
+  std::atomic<bool> b1_entered_s1_exec{false};
+  absl::Mutex order_mu;
+  std::vector<int32_t> s1_execution_order;
+
+  auto stage0 = MakeTagStage0(&b0_in_s0_exec, &allow_b0_s0_exec, &b1_done_s0);
+  auto stage1 = std::make_unique<PipelinedMockStageKernel>(
+      "stage1",
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("s0_out")}),
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("out")}),
+      [&](const Kernel::ExecuteContext& ctx, std::vector<Value>& outputs) {
+        const int32_t tag = ctx.inputs[0].Get<HostBuffer>().flat<int32_t>()(0);
+        // Simulate off-lock Stage 1 H2D preparation before acquiring stage 1
+        // enqueue lock.
+        if (tag == 0) {
+          b0_in_s1_h2d.Notify();
+          allow_b0_s1_h2d.WaitForNotification();
+        }
+        if (ctx.run_context.before_device_enqueue) {
+          ctx.run_context.before_device_enqueue();
+        }
+        if (tag == 1) {
+          b1_entered_s1_exec.store(true);
+        }
+        {
+          absl::MutexLock lock(order_mu);
+          s1_execution_order.push_back(tag);
+        }
+        outputs.push_back(
+            Value(AsHostBuffer<int32_t>({tag + 100}, xla::ifrt::Shape({1, 1}))));
+        if (ctx.run_context.on_device_enqueued) {
+          ctx.run_context.on_device_enqueued();
+        }
+        return absl::OkStatus();
+      });
+
+  std::vector<std::unique_ptr<Kernel>> batched_graph;
+  batched_graph.push_back(std::move(stage0));
+  batched_graph.push_back(std::move(stage1));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Kernel> batch_runner_op,
+      CreateBatchRunnerOp(std::move(batched_graph), MakeTagFifoBatchOptions(),
+                          &thread_pool));
+  auto* async_runner =
+      dynamic_cast<CancellableAsyncKernel*>(batch_runner_op.get());
+  ASSERT_NE(async_runner, nullptr);
+
+  Kernel::ExecuteContext ctx0;
+  ctx0.named_values = {
+      {"tag", Value(AsHostBuffer<int32_t>({0}, xla::ifrt::Shape({1, 1})))}};
+  Kernel::ExecuteContext ctx1;
+  ctx1.named_values = {
+      {"tag", Value(AsHostBuffer<int32_t>({1}, xla::ifrt::Shape({1, 1})))}};
+
+  tsl::Future<> f0 = async_runner->RunAsync(ctx0);
+  // Ensure batch 0 holds stage 0 ticket 0 before launching batch 1.
+  b0_in_s0_exec.WaitForNotification();
+
+  tsl::Future<> f1 = async_runner->RunAsync(ctx1);
+  allow_b0_s0_exec.Notify();
+
+  // Wait until batch 0 is blocked in off-lock Stage 1 H2D AND batch 1 has
+  // concurrently finished Stage 0 (entering Stage 1 H2D/lock).
+  b0_in_s1_h2d.WaitForNotification();
+  b1_done_s0.WaitForNotification();
+  EXPECT_FALSE(b1_entered_s1_exec.load());
+
+  allow_b0_s1_h2d.Notify();
+  TF_ASSERT_OK(f0.Await());
+  TF_ASSERT_OK(f1.Await());
+
+  {
+    absl::MutexLock lock(order_mu);
+    EXPECT_THAT(s1_execution_order, testing::ElementsAre(0, 1));
+  }
+  EXPECT_THAT(
+      ctx0.named_values.at("out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<int32_t>({100}, xla::ifrt::Shape({1, 1}))));
+  EXPECT_THAT(
+      ctx1.named_values.at("out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<int32_t>({101}, xla::ifrt::Shape({1, 1}))));
+}
+
+TEST(BatchRunnerOpPipeliningTest,
+     MultiKernelFifoTicketLockAdvancesTurnOnStageError) {
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "err_batch_pool", 4);
+
+  absl::Notification b0_in_s0_exec;
+  absl::Notification allow_b0_s0_exec;
+  absl::Notification b0_in_s1_h2d;
+  absl::Notification allow_b0_s1_h2d;
+  absl::Notification b1_done_s0;
+
+  auto stage0 = MakeTagStage0(&b0_in_s0_exec, &allow_b0_s0_exec, &b1_done_s0);
+  auto stage1 = std::make_unique<PipelinedMockStageKernel>(
+      "stage1",
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("s0_out")}),
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("out")}),
+      [&](const Kernel::ExecuteContext& ctx, std::vector<Value>& outputs) {
+        const int32_t tag = ctx.inputs[0].Get<HostBuffer>().flat<int32_t>()(0);
+        if (tag == 0) {
+          b0_in_s1_h2d.Notify();
+          allow_b0_s1_h2d.WaitForNotification();
+          // Fail off-lock before invoking `before_device_enqueue()` for stage 1.
+          return absl::InvalidArgumentError("simulated stage 1 h2d error");
+        }
+        if (ctx.run_context.before_device_enqueue) {
+          ctx.run_context.before_device_enqueue();
+        }
+        outputs.push_back(
+            Value(AsHostBuffer<int32_t>({tag + 200}, xla::ifrt::Shape({1, 1}))));
+        if (ctx.run_context.on_device_enqueued) {
+          ctx.run_context.on_device_enqueued();
+        }
+        return absl::OkStatus();
+      });
+
+  std::vector<std::unique_ptr<Kernel>> batched_graph;
+  batched_graph.push_back(std::move(stage0));
+  batched_graph.push_back(std::move(stage1));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Kernel> batch_runner_op,
+      CreateBatchRunnerOp(std::move(batched_graph), MakeTagFifoBatchOptions(),
+                          &thread_pool));
+  auto* async_runner =
+      dynamic_cast<CancellableAsyncKernel*>(batch_runner_op.get());
+  ASSERT_NE(async_runner, nullptr);
+
+  Kernel::ExecuteContext ctx0;
+  ctx0.named_values = {
+      {"tag", Value(AsHostBuffer<int32_t>({0}, xla::ifrt::Shape({1, 1})))}};
+  Kernel::ExecuteContext ctx1;
+  ctx1.named_values = {
+      {"tag", Value(AsHostBuffer<int32_t>({1}, xla::ifrt::Shape({1, 1})))}};
+
+  tsl::Future<> f0 = async_runner->RunAsync(ctx0);
+  b0_in_s0_exec.WaitForNotification();
+
+  tsl::Future<> f1 = async_runner->RunAsync(ctx1);
+  allow_b0_s0_exec.Notify();
+
+  b0_in_s1_h2d.WaitForNotification();
+  b1_done_s0.WaitForNotification();
+
+  // Trigger batch 0's failure in stage 1 H2D; outer cleanup must still advance
+  // stage 1's ticket so batch 1 unblocks and finishes.
+  allow_b0_s1_h2d.Notify();
+  EXPECT_THAT(f0.Await(), StatusIs(absl::StatusCode::kInvalidArgument,
+                                   testing::HasSubstr("simulated stage 1 h2d")));
+  TF_ASSERT_OK(f1.Await());
+  EXPECT_THAT(
+      ctx1.named_values.at("out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<int32_t>({201}, xla::ifrt::Shape({1, 1}))));
+}
+
+TEST(BatchRunnerOpPipeliningTest,
+     MultiKernelFailureAfterSkippedHookFreeStageDoesNotDeadlock) {
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "hookfree_pool", 4);
+
+  auto stage0 = std::make_unique<PipelinedMockStageKernel>(
+      "stage0",
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("tag")}),
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("s0_out")}),
+      [](const Kernel::ExecuteContext& ctx, std::vector<Value>& outputs) {
+        const int32_t tag = ctx.inputs[0].Get<HostBuffer>().flat<int32_t>()(0);
+        if (ctx.run_context.before_device_enqueue) {
+          ctx.run_context.before_device_enqueue();
+        }
+        outputs.push_back(
+            Value(AsHostBuffer<int32_t>({tag}, xla::ifrt::Shape({1, 1}))));
+        if (ctx.run_context.on_device_enqueued) {
+          ctx.run_context.on_device_enqueued();
+        }
+        return absl::OkStatus();
+      });
+
+  // Middle host stage that never invokes device-enqueue hooks and fails on tag
+  // == 1.
+  auto stage1_host = std::make_unique<PipelinedMockStageKernel>(
+      "stage1_host",
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("s0_out")}),
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("s1_out")}),
+      [](const Kernel::ExecuteContext& ctx, std::vector<Value>& outputs) {
+        const int32_t tag = ctx.inputs[0].Get<HostBuffer>().flat<int32_t>()(0);
+        if (tag == 1) {
+          return absl::InvalidArgumentError("simulated host stage error");
+        }
+        outputs.push_back(
+            Value(AsHostBuffer<int32_t>({tag + 10}, xla::ifrt::Shape({1, 1}))));
+        return absl::OkStatus();
+      });
+
+  auto stage2 = std::make_unique<PipelinedMockStageKernel>(
+      "stage2",
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("s1_out")}),
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedS32Spec("out")}),
+      [](const Kernel::ExecuteContext& ctx, std::vector<Value>& outputs) {
+        const int32_t val = ctx.inputs[0].Get<HostBuffer>().flat<int32_t>()(0);
+        if (ctx.run_context.before_device_enqueue) {
+          ctx.run_context.before_device_enqueue();
+        }
+        outputs.push_back(
+            Value(AsHostBuffer<int32_t>({val + 100}, xla::ifrt::Shape({1, 1}))));
+        if (ctx.run_context.on_device_enqueued) {
+          ctx.run_context.on_device_enqueued();
+        }
+        return absl::OkStatus();
+      });
+
+  std::vector<std::unique_ptr<Kernel>> batched_graph;
+  batched_graph.push_back(std::move(stage0));
+  batched_graph.push_back(std::move(stage1_host));
+  batched_graph.push_back(std::move(stage2));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Kernel> batch_runner_op,
+      CreateBatchRunnerOp(std::move(batched_graph), MakeTagFifoBatchOptions(),
+                          &thread_pool));
+  auto* async_runner =
+      dynamic_cast<CancellableAsyncKernel*>(batch_runner_op.get());
+  ASSERT_NE(async_runner, nullptr);
+
+  // Batch 0 succeeds (skips hooks on stage1_host).
+  Kernel::ExecuteContext ctx0;
+  ctx0.named_values = {
+      {"tag", Value(AsHostBuffer<int32_t>({0}, xla::ifrt::Shape({1, 1})))}};
+  TF_ASSERT_OK(async_runner->RunAsync(ctx0).Await());
+  EXPECT_THAT(
+      ctx0.named_values.at("out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<int32_t>({110}, xla::ifrt::Shape({1, 1}))));
+
+  // Batch 1 fails in stage1_host after claiming ticket 1 in stage 0; cleanup
+  // must not deadlock on stage1_host's turn counter.
+  Kernel::ExecuteContext ctx1;
+  ctx1.named_values = {
+      {"tag", Value(AsHostBuffer<int32_t>({1}, xla::ifrt::Shape({1, 1})))}};
+  EXPECT_THAT(
+      async_runner->RunAsync(ctx1).Await(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               testing::HasSubstr("simulated host stage error")));
+
+  // Batch 2 still succeeds cleanly afterwards.
+  Kernel::ExecuteContext ctx2;
+  ctx2.named_values = {
+      {"tag", Value(AsHostBuffer<int32_t>({2}, xla::ifrt::Shape({1, 1})))}};
+  TF_ASSERT_OK(async_runner->RunAsync(ctx2).Await());
+  EXPECT_THAT(
+      ctx2.named_values.at("out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<int32_t>({112}, xla::ifrt::Shape({1, 1}))));
 }
 
 }  // namespace

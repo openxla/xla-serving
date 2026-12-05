@@ -122,6 +122,11 @@ class LoadedStableHlo {
     return weight_specs_;
   }
 
+  // Returns the `ArgSpec`s for model user inputs (excluding weights).
+  const std::vector<ArgSpec>& user_input_specs() const {
+    return user_input_specs_;
+  }
+
   // Returns the `ArgSpec`s for model outputs.
   const std::vector<ArgSpec>& output_specs() const { return output_specs_; }
 
@@ -155,11 +160,12 @@ class LoadedStableHlo {
       std::optional<std::unique_ptr<ModuleBundleWithLoader>>
           symbolic_module_bundle,
       std::vector<std::optional<ArgSpec>> weight_specs,
-      std::vector<ArgSpec> output_specs, int num_user_inputs, int num_outputs,
-      bool has_streaming)
+      std::vector<ArgSpec> user_input_specs, std::vector<ArgSpec> output_specs,
+      int num_user_inputs, int num_outputs, bool has_streaming)
       : concrete_module_bundles_(std::move(concrete_module_bundles)),
         symbolic_module_bundle_(std::move(symbolic_module_bundle)),
         weight_specs_(std::move(weight_specs)),
+        user_input_specs_(std::move(user_input_specs)),
         output_specs_(std::move(output_specs)),
         num_user_inputs_(num_user_inputs),
         num_outputs_(num_outputs),
@@ -182,6 +188,9 @@ class LoadedStableHlo {
   // `ArgSpec`s for model weights. When a weight is not used by any of the
   // StableHLO(s), the corresponding `ArgSpec` will be `std::nullopt`.
   const std::vector<std::optional<ArgSpec>> weight_specs_;
+
+  // `ArgSpec`s for user-provided inputs (excluding weights).
+  const std::vector<ArgSpec> user_input_specs_;
 
   // `ArgSpec`s for model outputs.
   const std::vector<ArgSpec> output_specs_;

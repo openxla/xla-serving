@@ -35,6 +35,7 @@
 #include "absl/base/nullability.h"  // from @abseil-cpp
 #include "absl/base/optimization.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
+#include "absl/container/flat_hash_set.h"  // from @abseil-cpp
 #include "absl/flags/flag.h"  // from @abseil-cpp
 #include "absl/log/check.h"  // from @abseil-cpp
 #include "absl/log/log.h"  // from @abseil-cpp
@@ -313,7 +314,6 @@ absl::StatusOr<std::string> ResolveWeightsName(
 }
 
 // Build a BatchKernel from a list of kernels to be batched.
-
 absl::StatusOr<std::unique_ptr<Kernel>> BuildBatchKernel(
     std::vector<std::unique_ptr<Kernel>> batched_kernels,
     const xla_saved_model_orchestration::Pipeline& pipeline,
@@ -334,14 +334,34 @@ absl::StatusOr<std::unique_ptr<Kernel>> BuildBatchKernel(
   }
 
   std::vector<MetaArgSpec> input_signature;
-  if (!batched_kernels.empty() &&
-      batched_kernels.front()->input_signature() != nullptr) {
-    input_signature = batched_kernels.front()->input_signature()->specs();
-  }
   std::vector<MetaArgSpec> output_signature;
-  if (!batched_kernels.empty() &&
-      batched_kernels.back()->output_signature() != nullptr) {
-    output_signature = batched_kernels.back()->output_signature()->specs();
+  if (!batched_kernels.empty()) {
+    if (pipeline.keyword_arguments_based() && batched_kernels.size() > 1) {
+      absl::flat_hash_set<std::string> produced_names;
+      absl::flat_hash_set<std::string> seen_inputs;
+      for (const auto& kernel : batched_kernels) {
+        if (kernel->input_signature() != nullptr) {
+          for (const MetaArgSpec& spec : kernel->input_signature()->specs()) {
+            if (spec.name.has_value() && !produced_names.contains(*spec.name) &&
+                seen_inputs.insert(*spec.name).second) {
+              input_signature.push_back(spec);
+            }
+          }
+        }
+        if (kernel->output_signature() != nullptr) {
+          for (const MetaArgSpec& spec : kernel->output_signature()->specs()) {
+            if (spec.name.has_value()) {
+              produced_names.insert(*spec.name);
+            }
+          }
+        }
+      }
+    } else if (batched_kernels.front()->input_signature() != nullptr) {
+      input_signature = batched_kernels.front()->input_signature()->specs();
+    }
+    if (batched_kernels.back()->output_signature() != nullptr) {
+      output_signature = batched_kernels.back()->output_signature()->specs();
+    }
   }
   BatchOptions::BatchPaddingPolicy batch_padding_policy =
       batch_options.batch_padding_policy();
@@ -358,6 +378,7 @@ absl::StatusOr<std::unique_ptr<Kernel>> BuildBatchKernel(
   BatchRunnerOpOptions batch_runner_op_options = {
       .input_signature = std::move(input_signature),
       .output_signature = std::move(output_signature),
+      .keyword_arguments_based = pipeline.keyword_arguments_based(),
 
       // Allow overriding  `num_batch_threads` and `max_enqueued_batches` from
       // the create options.
@@ -1833,16 +1854,30 @@ absl::StatusOr<std::vector<Value>> Interpreter::Run(
         run_options, std::move(resolved_placements), callback_id_);
 
     if (graph_bundle->keyword_arguments_execution) {
+      absl::flat_hash_map<std::string, Value> synthesized_keyword_inputs;
+      const absl::flat_hash_map<std::string, Value>* effective_keyword_inputs =
+          &keyword_inputs;
+      if (keyword_inputs.empty() && !positional_inputs.empty()) {
+        TF_ASSIGN_OR_RETURN(
+            synthesized_keyword_inputs,
+            graph_bundle->signature.input_signature.UnflattenToMap(
+                std::vector<Value>(positional_inputs.begin(),
+                                   positional_inputs.end())));
+        effective_keyword_inputs = &synthesized_keyword_inputs;
+      }
       TF_RETURN_IF_ERROR(ValidateKeywordInputDTypes(
           graph_bundle->pipeline_name, graph_bundle->signature.input_signature,
-          keyword_inputs));
-      absl::flat_hash_map<std::string, Value> keyword_outputs;
+          *effective_keyword_inputs));
+      std::vector<Value> unnamed_outputs;
       TF_ASSIGN_OR_RETURN(
-          keyword_outputs,
-          ExecuteLinearGraphWithKeywordArgs(std::move(run_context),
-                                            keyword_inputs, *graph,
-                                            create_options_->model_name,
-                                            create_options_->model_version));
+          auto keyword_outputs,
+          ExecuteLinearGraphWithKeywordArgs(
+              std::move(run_context), *effective_keyword_inputs, *graph,
+              create_options_->model_name, create_options_->model_version,
+              /*stage_hooks=*/{}, &unnamed_outputs));
+      if (!graph_bundle->signature.output_signature.IsAllSpecWithName()) {
+        return unnamed_outputs;
+      }
       TF_ASSIGN_OR_RETURN(
           std::vector<absl::string_view> pipeline_output_names,
           graph_bundle->signature.output_signature.GetAllNames());
@@ -1944,12 +1979,35 @@ tsl::Future<std::vector<Value>> Interpreter::RunAsync(
       return tsl::Future<std::vector<Value>>(graph.status());
     }
 
-    std::vector<Placement> resolved_placements =
-        (*graph_bundle)
-            ->signature.output_signature.ResolvePlacements(
-                run_options.output_placement_map);
+    std::vector<Placement> resolved_placements;
+    if (!(*graph_bundle)->keyword_arguments_execution) {
+      resolved_placements =
+          (*graph_bundle)
+              ->signature.output_signature.ResolvePlacements(
+                  run_options.output_placement_map);
+    }
     RunContext run_context = RunContext::Create(
         run_options, std::move(resolved_placements), callback_id_);
+
+    if ((*graph_bundle)->keyword_arguments_execution) {
+      tsl::thread::ThreadPool* pool =
+          create_options_->execute_worker_thread_pool;
+      if (pool == nullptr) {
+        return tsl::Future<std::vector<Value>>(
+            Run(pipeline_name, positional_inputs, keyword_inputs, run_options));
+      }
+      auto [kw_promise, kw_future] = tsl::MakePromise<std::vector<Value>>();
+      pool->Schedule(
+          [this, pipeline = std::string(pipeline_name),
+           pos_copy = std::vector<Value>(positional_inputs.begin(),
+                                         positional_inputs.end()),
+           kw_copy = keyword_inputs, opts = run_options,
+           shared_promise = std::move(kw_promise).ToShared()]() mutable {
+            std::move(shared_promise)
+                ->Set(Run(pipeline, pos_copy, kw_copy, opts));
+          });
+      return kw_future;
+    }
 
     if (keyword_inputs.empty()) {
       if (absl::Status status = ValidateVectorInputDTypes(
