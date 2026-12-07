@@ -28,6 +28,7 @@
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/str_cat.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
+#include "runtime/core/dynamic_dma_utils.h"  // from @xla_serving
 #include "runtime/core/h2d_transfer_executor.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/sharding_utils.h"  // from @xla_serving
@@ -83,6 +84,14 @@ struct DeviceArenaEntry {
   // and keeping backing host memory alive until async individual H2D transfers
   // complete.
   HostBuffer source_buffer;
+
+  // Set for an input that has fewer rows than `on_device_shape` (dynamic DMA,
+  // see dynamic_dma_utils.h): `on_device_shape` with the rows of the input
+  // along dimension 0. The slice of the entry is still sized for
+  // `on_device_shape`, but only the rows of the input are linearized and
+  // copied, to the front of the slice, in a transfer of its own. The rest of
+  // the slice is left uninitialized.
+  std::optional<xla::Shape> prefix_shape;
 };
 
 // Checks sharding-agnostic `HostBuffer` and `MemoryKind` properties to
@@ -177,7 +186,9 @@ absl::StatusOr<xla::HostMemoryAllocator::OwnedPtr> AllocateHostBuffer(
 // Allocates a single device arena on `pjrt_device`, coalesces entries up to
 // `individual_transfer_threshold_in_bytes` through a shared host arena into a
 // single H2D transfer, transfers larger entries individually into their aligned
-// slices, and returns the resulting `PjRtBuffer`s in `entries` order.
+// slices, and returns the resulting `PjRtBuffer`s in `entries` order. An entry
+// with a `prefix_shape` gets a slice for its `on_device_shape` and is always
+// transferred individually, so that only the rows that it has are copied.
 absl::StatusOr<std::vector<std::shared_ptr<xla::PjRtBuffer>>>
 TransferEntriesToDevice(
     xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
@@ -192,7 +203,10 @@ TransferEntriesToDevice(
   std::vector<size_t> individual_indices;
   coalesced_indices.reserve(entries.size());
   for (size_t i = 0; i < entries.size(); ++i) {
-    if (entries[i].on_device_bytes > individual_transfer_threshold_in_bytes) {
+    // A coalesced transfer copies the whole slice of every entry, so an entry
+    // with a `prefix_shape` is not coalesced.
+    if (entries[i].prefix_shape.has_value() ||
+        entries[i].on_device_bytes > individual_transfer_threshold_in_bytes) {
       individual_indices.push_back(i);
     } else {
       coalesced_indices.push_back(i);
@@ -287,16 +301,27 @@ TransferEntriesToDevice(
     TF_ASSIGN_OR_RETURN(
         xla::PjRtRawBufferRef sliced_buffer,
         device_raw_buffer->Slice(transfer_slice.offset, transfer_slice.size));
-    TF_ASSIGN_OR_RETURN(
-        xla::PjRtDeviceEventRef copy_event,
-        common_pjrt_client->LinearizeHostBufferInto(
-            entry.source_buffer.base(), entry.on_device_shape.element_type(),
-            entry.on_device_shape.dimensions(),
-            entry.source_buffer.byte_strides(),
-            xla::PjRtClient::HostBufferSemantics::
-                kImmutableUntilTransferCompletes,
-            [source_buffer = entry.source_buffer]() {}, entry.on_device_shape,
-            sliced_buffer));
+    // An entry with a `prefix_shape` is linearized as an array of that shape,
+    // which is copied to the front of its slice.
+    const xla::Shape& linearized_shape = entry.prefix_shape.has_value()
+                                             ? *entry.prefix_shape
+                                             : entry.on_device_shape;
+    xla::PjRtDeviceEventRef copy_event;
+    if (entry.source_buffer.shape().num_elements() == 0) {
+      // An input without rows: there is nothing to copy.
+      TF_ASSIGN_OR_RETURN(copy_event,
+                          sliced_buffer->MakeAllocationReadyEvent());
+    } else {
+      TF_ASSIGN_OR_RETURN(
+          copy_event,
+          common_pjrt_client->LinearizeHostBufferInto(
+              entry.source_buffer.base(), linearized_shape.element_type(),
+              linearized_shape.dimensions(), entry.source_buffer.byte_strides(),
+              xla::PjRtClient::HostBufferSemantics::
+                  kImmutableUntilTransferCompletes,
+              [source_buffer = entry.source_buffer]() {}, linearized_shape,
+              sliced_buffer));
+    }
     TF_ASSIGN_OR_RETURN(
         std::unique_ptr<xla::PjRtBuffer> buffer,
         common_pjrt_client->DefineBuffer(
@@ -386,9 +411,13 @@ ArenaH2DTransferExecutor::ArenaH2DTransferExecutor(
 absl::StatusOr<std::vector<xla::ifrt::ArrayRef>>
 ArenaH2DTransferExecutor::ExecuteTransfer(
     absl::Span<const HostBuffer> inputs,
-    absl::Span<const xla::ifrt::ShardingRef> input_shardings) const {
+    absl::Span<const xla::ifrt::ShardingRef> input_shardings,
+    absl::Span<const std::optional<StaticShape>> static_shapes) const {
   if (inputs.size() != input_shardings.size()) {
     return absl::InvalidArgumentError("inputs and shardings size mismatch");
+  }
+  if (!static_shapes.empty() && static_shapes.size() != inputs.size()) {
+    return absl::InvalidArgumentError("inputs and static_shapes size mismatch");
   }
   if (inputs.empty()) {
     return std::vector<xla::ifrt::ArrayRef>();
@@ -401,6 +430,20 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
   struct DeviceBatch {
     std::vector<DeviceArenaEntry> entries;
     std::vector<OutputBufferIndex> output_indices;
+    // Bytes that the entries with a `prefix_shape` take in the device arena,
+    // and bytes that are copied into them.
+    int64_t dynamic_dma_allocated_bytes = 0;
+    int64_t dynamic_dma_transferred_bytes = 0;
+  };
+
+  // Returns the static shape of input `i` if the input has fewer rows than it.
+  // A static shape equal to the shape of the input changes nothing.
+  auto get_static_shape_of_short_input = [&](int i) -> const StaticShape* {
+    if (static_shapes.empty() || !static_shapes[i].has_value() ||
+        static_shapes[i]->shape == inputs[i].shape()) {
+      return nullptr;
+    }
+    return &*static_shapes[i];
   };
 
   std::vector<xla::ifrt::ArrayRef> results(inputs.size());
@@ -462,8 +505,26 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
       }
     }
 
-    if (!unpartitioned_sharding.has_value() ||
-        !IsArenaEligibleInput(inputs[i], sharding->memory_kind())) {
+    // An input with fewer rows than its static shape is transferred with
+    // dynamic DMA, which only supports an input on one device. The fallback
+    // path cannot transfer it, so the arena also takes it with any other
+    // sharding that places it on one device.
+    const StaticShape* static_shape = get_static_shape_of_short_input(i);
+    if (static_shape != nullptr) {
+      if (!unpartitioned_sharding.has_value() &&
+          sharding->devices()->size() == 1) {
+        unpartitioned_sharding = sharding;
+      }
+      if (!unpartitioned_sharding.has_value() ||
+          (*unpartitioned_sharding)->devices()->size() != 1) {
+        return absl::UnimplementedError(absl::StrCat(
+            "Dynamic DMA only supports single-device inputs, but the input of "
+            "shape ",
+            inputs[i].shape(), " with static shape ", static_shape->shape,
+            " has sharding ", *sharding, "."));
+      }
+    } else if (!unpartitioned_sharding.has_value() ||
+               !IsArenaEligibleInput(inputs[i], sharding->memory_kind())) {
       fallback_input_indices.push_back(i);
       continue;
     }
@@ -480,10 +541,15 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
     }
     arena_buffers[i].resize(target_devices.size());
 
-    TF_ASSIGN_OR_RETURN(xla::PrimitiveType primitive_type,
-                        xla::ifrt::ToPrimitiveType(inputs[i].dtype()));
-    xla::Shape host_shape =
-        xla::ShapeUtil::MakeShape(primitive_type, inputs[i].shape().dims());
+    // An input with fewer rows than its static shape takes the shapes of its
+    // entry from `PlanDynamicDmaTransfer()` instead.
+    xla::Shape host_shape;
+    if (static_shape == nullptr) {
+      TF_ASSIGN_OR_RETURN(xla::PrimitiveType primitive_type,
+                          xla::ifrt::ToPrimitiveType(inputs[i].dtype()));
+      host_shape =
+          xla::ShapeUtil::MakeShape(primitive_type, inputs[i].shape().dims());
+    }
     for (size_t k = 0; k < target_devices.size(); ++k) {
       xla::ifrt::Device* target_device = target_devices[k];
       xla::ifrt::PjRtCompatibleDevice* pjrt_compatible_device =
@@ -495,20 +561,43 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
       xla::PjRtDevice* pjrt_device = pjrt_compatible_device->pjrt_device();
       TF_ASSIGN_OR_RETURN(xla::PjRtMemorySpace * memory_space,
                           pjrt_device->default_memory_space());
-      TF_ASSIGN_OR_RETURN(
-          xla::Shape on_device_shape,
-          common_pjrt_client_->MakeDefaultShapeForMemorySpace(
-              memory_space, host_shape,
-              host_shape.has_layout() ? &host_shape.layout() : nullptr));
-      TF_ASSIGN_OR_RETURN(int64_t on_device_bytes,
-                          common_pjrt_client_->GetOnDeviceBytesCount(
-                              memory_space, on_device_shape));
+
+      std::optional<DynamicDmaTransfer> dynamic_dma;
+      if (static_shape != nullptr) {
+        TF_ASSIGN_OR_RETURN(
+            dynamic_dma, PlanDynamicDmaTransfer(
+                             inputs[i], sharding->memory_kind(), *static_shape,
+                             *common_pjrt_client_, memory_space));
+      }
+
+      xla::Shape on_device_shape;
+      int64_t on_device_bytes = 0;
+      std::optional<xla::Shape> prefix_shape;
+      if (dynamic_dma.has_value()) {
+        on_device_shape = std::move(dynamic_dma->device_shape);
+        on_device_bytes = dynamic_dma->device_bytes;
+        prefix_shape = std::move(dynamic_dma->transfer_shape);
+      } else {
+        TF_ASSIGN_OR_RETURN(
+            on_device_shape,
+            common_pjrt_client_->MakeDefaultShapeForMemorySpace(
+                memory_space, host_shape,
+                host_shape.has_layout() ? &host_shape.layout() : nullptr));
+        TF_ASSIGN_OR_RETURN(on_device_bytes,
+                            common_pjrt_client_->GetOnDeviceBytesCount(
+                                memory_space, on_device_shape));
+      }
 
       DeviceBatch& batch = batches_by_device[pjrt_device];
+      if (dynamic_dma.has_value()) {
+        batch.dynamic_dma_allocated_bytes += on_device_bytes;
+        batch.dynamic_dma_transferred_bytes += dynamic_dma->dma_bytes;
+      }
       batch.entries.push_back(DeviceArenaEntry{
           .on_device_shape = std::move(on_device_shape),
           .on_device_bytes = on_device_bytes,
           .source_buffer = inputs[i],
+          .prefix_shape = std::move(prefix_shape),
       });
       batch.output_indices.push_back(
           OutputBufferIndex{.input_index = i, .shard_index = k});
@@ -530,6 +619,10 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
       arena_buffers[output_index.input_index][output_index.shard_index] =
           std::move(device_buffers[b]);
     }
+    if (batch.dynamic_dma_allocated_bytes > 0) {
+      RecordDynamicDmaBytes(batch.dynamic_dma_allocated_bytes,
+                            batch.dynamic_dma_transferred_bytes);
+    }
   }
 
   // Phase 3: Assemble IFRT Arrays for all arena-transferred inputs.
@@ -537,12 +630,18 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
     if (arena_buffers[i].empty()) {
       continue;
     }
+    // The array of an input with fewer rows than its static shape has the
+    // static shape, in its layout.
+    const StaticShape* static_shape = get_static_shape_of_short_input(i);
     TF_ASSIGN_OR_RETURN(
         tsl::RCReference<xla::ifrt::PjRtArray> array,
         xla::ifrt::PjRtArray::Create(
-            client_, inputs[i].dtype(), inputs[i].shape(),
+            client_, inputs[i].dtype(),
+            static_shape != nullptr ? static_shape->shape : inputs[i].shape(),
             effective_shardings[i], std::move(arena_buffers[i]),
-            /*layout=*/std::shared_ptr<const xla::PjRtLayout>()));
+            static_shape != nullptr
+                ? static_shape->layout
+                : std::shared_ptr<const xla::PjRtLayout>()));
     results[i] = tsl::RCReference<xla::ifrt::Array>(std::move(array));
   }
 
