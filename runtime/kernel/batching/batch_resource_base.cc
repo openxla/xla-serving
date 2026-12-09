@@ -286,6 +286,8 @@ BatchResourceBase::BatchTask::CreateSplitTask(
   task->request_cost = this->request_cost;
   task->forced_warmup_batch_size = this->forced_warmup_batch_size;
   task->criticality_val = this->criticality_val;
+  task->latency_priority_val = this->latency_priority_val;
+  task->admission_order_val = this->admission_order_val;
 
   return task;
 }
@@ -347,6 +349,9 @@ absl::Status BatchResourceBase::RegisterInput(
   batch_components->guid = guid;
   batch_components->propagated_context =
       tsl::Context(tsl::ContextKind::kThread);
+  batch_components->latency_priority_val =
+      context->run_context.latency_priority;
+  batch_components->admission_order_val = context->run_context.admission_order;
 
   TF_ASSIGN_OR_RETURN(absl::Span<const Value> inputs_for_batch,
                       GetInputsToBatch(context));
