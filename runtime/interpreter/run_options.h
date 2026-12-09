@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
@@ -126,6 +127,19 @@ struct RunOptions {
   // The unique identifier for this execution request. Internal-only field,
   // populated automatically by the Interpreter. User should not set this field.
   int32_t request_id = -1;
+
+  // The latency priority of the request among the requests of the same
+  // criticality, for the priority-aware batch scheduler: requests of latency
+  // priority 1 are processed before those of latency priority 0, and evict them
+  // from a full queue. Only 0 and 1 are supported: the scheduler treats any
+  // other value as 0. Kernels read the value from `RunContext`, as set here.
+  int32_t latency_priority = 0;
+
+  // The admission order of the request among the requests of the same
+  // criticality and latency priority, for the priority-aware batch scheduler:
+  // requests with a lower admission order are processed first, and those
+  // without one last.
+  std::optional<int64_t> admission_order;
 };
 
 }  // namespace xla_serving

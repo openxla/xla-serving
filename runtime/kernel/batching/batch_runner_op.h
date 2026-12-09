@@ -33,6 +33,7 @@
 #include "runtime/core/default_allocator.h"  // from @xla_serving
 #include "runtime/core/flat_signature.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
+#include "runtime/interpreter/context.h"  // from @xla_serving
 #include "runtime/kernel/batching/batch_options_utils.h"  // from @xla_serving
 #include "runtime/kernel/batching/batch_resource_base.h"  // from @xla_serving
 #include "runtime/kernel/kernel.h"  // from @xla_serving
@@ -98,8 +99,7 @@ class XlaServingBatchResource : public BatchResourceBase {
 
   void ProcessFuncBatchImpl(
       const BatchResourceBase::BatchTask& propagated_task,
-      std::vector<int32_t> batch_request_ids,
-      absl::Span<const HostBuffer> inputs,
+      RunContext propagated_run_context, absl::Span<const HostBuffer> inputs,
       std::vector<HostBuffer>* combined_outputs,
       std::function<void(const absl::Status&)> done) const override;
 
