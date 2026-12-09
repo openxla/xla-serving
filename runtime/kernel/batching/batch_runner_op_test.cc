@@ -50,6 +50,7 @@
 #include "runtime/core/stablehlo_utils.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "runtime/core/value_matcher.h"  // from @xla_serving
+#include "runtime/interpreter/context.h"  // from @xla_serving
 #include "runtime/interpreter/manifest_utils.h"  // from @xla_serving
 #include "runtime/kernel/batching/batch_options_utils.h"  // from @xla_serving
 #include "runtime/kernel/batching/batch_resource_base.h"  // from @xla_serving
@@ -1297,8 +1298,7 @@ class FailingTestXlaServingBatchResource : public XlaServingBatchResource {
  protected:
   void ProcessFuncBatchImpl(
       const BatchResourceBase::BatchTask& last_task,
-      std::vector<int32_t> batch_request_ids,
-      absl::Span<const HostBuffer> inputs,
+      RunContext propagated_run_context, absl::Span<const HostBuffer> inputs,
       std::vector<HostBuffer>* combined_outputs,
       std::function<void(const absl::Status&)> done) const override {
     if (!inputs.empty() && inputs[0].shape().dims()[0] == failing_batch_size_) {
@@ -1306,7 +1306,7 @@ class FailingTestXlaServingBatchResource : public XlaServingBatchResource {
       return;
     }
     XlaServingBatchResource::ProcessFuncBatchImpl(
-        last_task, std::move(batch_request_ids), inputs, combined_outputs,
+        last_task, std::move(propagated_run_context), inputs, combined_outputs,
         done);
   }
 
@@ -1763,6 +1763,78 @@ TEST(BatchRunnerOpIdentityKernelTest,
                 ElementsAre(ValueOfType<HostBuffer>(
                     HostBufferEq(valid_inputs[0].Get<HostBuffer>()))));
   }
+}
+
+TEST_F(BatchRunnerOpTest,
+       PriorityAwareQueueUsesLatencyPriorityAndAdmissionOrder) {
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_pool",
+                                      /*num_threads=*/2);
+  KernelBuilderContext context;
+  TF_ASSERT_OK(context.SetConfig(kNumKernelInputs, 1));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Kernel> identity_kernel,
+                          IdentityKernel::Create(context));
+  std::vector<std::unique_ptr<Kernel>> batched_graph;
+  batched_graph.push_back(std::move(identity_kernel));
+
+  // Priority-aware queue with capacity for a single batch of 10 inputs, which
+  // only runs once full (long batch timeout).
+  BatchRunnerOpOptions options{
+      .num_batch_threads = 1,
+      .max_enqueued_batches = 1,
+      .max_batch_size = 10,
+      .batch_timeout_micros = 100 * 1000 * 1000,
+      .allowed_batch_sizes = {10},
+      .enable_large_batch_splitting = false,
+      .priority_batching_policy = PriorityBatchingPolicy::kPriorityAware,
+      .priority_aware_batching_options = {.max_queue_depth = 10},
+      .allocator = DefaultAllocator::GetInstance(),
+  };
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Kernel> runner_op,
+      CreateBatchRunnerOp(std::move(batched_graph), options, &thread_pool));
+  auto* async_runner = dynamic_cast<CancellableAsyncKernel*>(runner_op.get());
+  ASSERT_NE(async_runner, nullptr);
+
+  struct Call {
+    std::vector<Value> inputs;
+    Kernel::ExecuteContext ctx;
+    tsl::Future<> future;
+  };
+  auto start_call = [&](int num_inputs, int32_t latency_priority,
+                        std::optional<int64_t> admission_order) {
+    auto call = std::make_unique<Call>();
+    std::vector<int32_t> data(num_inputs, 100);
+    call->inputs.push_back(
+        Value(AsHostBuffer<int32_t>(data, xla::ifrt::Shape({num_inputs}))));
+    call->ctx.inputs = absl::MakeSpan(call->inputs);
+    call->ctx.metadata = {.model_name = kModelName,
+                          .model_version = kModelVersion};
+    call->ctx.run_context.latency_priority = latency_priority;
+    call->ctx.run_context.admission_order = admission_order;
+    call->future = async_runner->RunAsync(call->ctx);
+    return call;
+  };
+
+  // The queue does not have room for the third call, which has higher latency
+  // priority than the first two: it evicts the one with the higher admission
+  // order even though that one was scheduled first.
+  auto higher_admission_order_call = start_call(
+      /*num_inputs=*/3, /*latency_priority=*/0, /*admission_order=*/2);
+  auto lower_admission_order_call = start_call(
+      /*num_inputs=*/3, /*latency_priority=*/0, /*admission_order=*/1);
+  auto higher_latency_priority_call = start_call(
+      /*num_inputs=*/6, /*latency_priority=*/1,
+      /*admission_order=*/std::nullopt);
+  EXPECT_THAT(higher_admission_order_call->future.Await(),
+              StatusIs(absl::StatusCode::kUnavailable,
+                       testing::HasSubstr("higher_latency_priority")));
+
+  // This call fills the batch (3 + 6 + 1 = 10), which is then processed.
+  auto last_call = start_call(/*num_inputs=*/1, /*latency_priority=*/0,
+                              /*admission_order=*/std::nullopt);
+  TF_EXPECT_OK(lower_admission_order_call->future.Await());
+  TF_EXPECT_OK(higher_latency_priority_call->future.Await());
+  TF_EXPECT_OK(last_call->future.Await());
 }
 
 }  // namespace
