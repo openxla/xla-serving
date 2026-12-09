@@ -1564,17 +1564,22 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
   input_shapes.reserve(inputs.size() + 1);
   std::vector<xla::ifrt::DType> input_dtypes;
   input_dtypes.reserve(inputs.size() + 1);
+  std::vector<Placement> input_placements;
+  input_placements.reserve(inputs.size() + 1);
 
-  // Gather shapes before appending streaming IDs to match cache signature.
+  // Gather shapes and placements before appending streaming IDs to match cache
+  // signature.
   for (const auto& input : inputs) {
     if (input.IsType<HostBuffer>()) {
       const auto& host_buf = input.Get<HostBuffer>();
       input_shapes.push_back(host_buf.shape());
       input_dtypes.push_back(host_buf.dtype());
+      input_placements.push_back(Placement::kHost);
     } else {
       const auto& device_buf = input.Get<xla_serving::DeviceBuffer>();
       input_shapes.push_back(device_buf.ifrt_array->shape());
       input_dtypes.push_back(device_buf.ifrt_array->dtype());
+      input_placements.push_back(Placement::kDevice);
     }
   }
 
@@ -1589,11 +1594,13 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
       input_shapes.push_back(xla::ifrt::Shape({}));
     }
     input_dtypes.push_back(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32));
+    input_placements.push_back(Placement::kHost);
   }
 
   TF_ASSIGN_OR_RETURN(
       SharedCachedExecutableBundle executable_bundle,
-      LookUpOrCreateExecutable(input_shapes, input_dtypes).Await());
+      LookUpOrCreateExecutable(input_shapes, input_dtypes, input_placements)
+          .Await());
 
   // Find the resources per the device(s) to use. If the executable is portable,
   // use the core selector to reserve a device first.

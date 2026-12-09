@@ -299,7 +299,8 @@ absl::Status AotStableHloRunner::PopulateAotExecutableCache(
 tsl::Future<AotStableHloRunner::SharedCachedExecutableBundle>
 AotStableHloRunner::LookUpOrCreateExecutable(
     absl::Span<const xla::ifrt::Shape> input_shapes,
-    absl::Span<const xla::ifrt::DType> input_dtypes) {
+    absl::Span<const xla::ifrt::DType> input_dtypes,
+    absl::Span<const Placement> input_placements) {
   absl::MutexLock lock(mutex_);
   const auto it = executable_bundles_.find(KeyView(input_shapes));
   if (ABSL_PREDICT_TRUE(it != executable_bundles_.end())) {

@@ -101,7 +101,8 @@ class StableHloRunner : public StableHloRunnerBase {
   // module "main" function.
   tsl::Future<SharedCachedExecutableBundle> LookUpOrCreateExecutable(
       absl::Span<const xla::ifrt::Shape> input_shapes,
-      absl::Span<const xla::ifrt::DType> input_dtypes) override;
+      absl::Span<const xla::ifrt::DType> input_dtypes,
+      absl::Span<const Placement> input_placements = {}) override;
 
   // Creates a new executable bundle synchronously.
   // `input_shapes` and `input_dtypes` are the shapes and dtypes of the inputs

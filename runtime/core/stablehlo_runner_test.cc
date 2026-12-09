@@ -174,11 +174,21 @@ class FlattenInputsTestOptimizer : public StablehloOptimizer {
       : nchw_transposed_args_(std::move(nchw_transposed_args)) {}
 
   absl::Status Optimize(const Args& args, mlir::ModuleOp module) override {
+    optimize_calls_.push_back(args.non_host_input_indices);
+    absl::flat_hash_set<int64_t> skipped_indices(args.variable_indices.begin(),
+                                                 args.variable_indices.end());
+    skipped_indices.insert(args.non_host_input_indices.begin(),
+                           args.non_host_input_indices.end());
     mlir::Operation& func_op = module.getBody()->front();
+    auto main_func = llvm::cast<mlir::func::FuncOp>(func_op);
     mlir::Block& entry_block = func_op.getRegion(0).front();
     std::vector<mlir::Type> new_arg_types;
     new_arg_types.reserve(entry_block.getNumArguments());
     for (mlir::BlockArgument arg : entry_block.getArguments()) {
+      if (skipped_indices.contains(arg.getArgNumber())) {
+        new_arg_types.push_back(arg.getType());
+        continue;
+      }
       mlir::Operation* reshape_op = *arg.getUsers().begin();
       mlir::Type r1_type = reshape_op->getResult(0).getType();
       arg.setType(r1_type);
@@ -186,11 +196,14 @@ class FlattenInputsTestOptimizer : public StablehloOptimizer {
       reshape_op->erase();
       new_arg_types.push_back(r1_type);
     }
-    auto new_func_type = mlir::FunctionType::get(module.getContext(),
-                                                 new_arg_types, new_arg_types);
+    auto new_func_type = mlir::FunctionType::get(
+        module.getContext(), new_arg_types,
+        main_func.getFunctionType().getResults());
     func_op.setAttr("function_type", mlir::TypeAttr::get(new_func_type));
-    auto main_func = llvm::cast<mlir::func::FuncOp>(func_op);
     for (int idx : nchw_transposed_args_) {
+      if (skipped_indices.contains(idx)) {
+        continue;
+      }
       main_func.setArgAttr(
           idx, kHostTransposeAttr,
           mlir::DenseI64ArrayAttr::get(module.getContext(), {0, 3, 1, 2}));
@@ -198,8 +211,13 @@ class FlattenInputsTestOptimizer : public StablehloOptimizer {
     return absl::OkStatus();
   }
 
+  const std::vector<std::vector<int64_t>>& optimize_calls() const {
+    return optimize_calls_;
+  }
+
  private:
   const absl::flat_hash_set<int> nchw_transposed_args_;
+  std::vector<std::vector<int64_t>> optimize_calls_;
 };
 
 class NonFlattenTransposeTestOptimizer : public StablehloOptimizer {
@@ -1979,6 +1997,101 @@ module @main {
       HostBufferEq(AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f,
                                         7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f},
                                        xla::ifrt::Shape({12}))));
+}
+
+TEST_F(StableHloRunnerExecuteOptionsTest,
+       ExecuteWithMixedHostAndDeviceBufferInputsSkipsNonHostOptimization) {
+  StableHlo::Spec stablehlo_spec = {
+      .inputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                  .shape = ArgShape({2, 2}),
+                  .sharding = xla::HloSharding::Replicate()},
+                 {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                  .shape = ArgShape({2, 3}),
+                  .sharding = xla::HloSharding::Replicate()}},
+      .outputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                   .shape = ArgShape(1, 4),
+                   .sharding = xla::HloSharding::Replicate()},
+                  {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                   .shape = ArgShape(1, 6),
+                   .sharding = xla::HloSharding::Replicate()}},
+      .mlir_module = std::string(R"mlir(
+module @main {
+  func.func @main(%arg0: tensor<2x2xf32>, %arg1: tensor<2x3xf32>)
+      -> (tensor<4xf32>, tensor<6xf32>) {
+    %0 = stablehlo.reshape %arg0 : (tensor<2x2xf32>) -> tensor<4xf32>
+    %1 = stablehlo.reshape %arg1 : (tensor<2x3xf32>) -> tensor<6xf32>
+    return %0, %1 : tensor<4xf32>, tensor<6xf32>
+  }
+}
+)mlir"),
+      .mlir_module_kept_var_idx = {0, 1},
+  };
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHlo> stablehlo,
+                          StableHlo::Create({stablehlo_spec}));
+
+  FlattenInputsTestOptimizer optimizer;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<StableHloRunner> runner,
+      StableHloRunner::Create(
+          std::move(stablehlo), GetCompileOptions(assigned_devices_),
+          ifrt_client_, /*persistent_compilation_cache=*/nullptr,
+          &ifrt_loaded_variable_registry_, {},
+          /*compilation_environment_proto=*/nullptr, thread_pool_.get(),
+          &optimizer, assigned_devices_,
+          /*serving_core_selector=*/nullptr));
+
+  const HostBuffer host_arg0 =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f}, xla::ifrt::Shape({2, 2}));
+  const HostBuffer host_arg1 = AsHostBuffer<float>(
+      {10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f}, xla::ifrt::Shape({2, 3}));
+  const HostBuffer expected_out0 =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f}, xla::ifrt::Shape({4}));
+  const HostBuffer expected_out1 = AsHostBuffer<float>(
+      {10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f}, xla::ifrt::Shape({6}));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(
+          ifrt_client_.get(), *(assigned_devices_->device_assignment)));
+  xla::ifrt::ShardingRef sharding = xla::ifrt::SingleDeviceSharding::Create(
+      device_list->devices().front(), xla::ifrt::MemoryKind());
+
+  auto make_device_buffer = [&](const HostBuffer& hb) -> xla_serving::DeviceBuffer {
+    auto ifrt_array = sharding_internal::MakeArrayFromHostBuffer(
+        *ifrt_client_, hb, device_list, sharding, *thread_pool_);
+    EXPECT_OK(ifrt_array);
+    return xla_serving::DeviceBuffer{
+        .ifrt_client = ifrt_client_,
+        .ifrt_array = std::move(*ifrt_array),
+        .sharding = sharding,
+        .device_list = device_list,
+    };
+  };
+
+  auto run_and_verify = [&](std::vector<Value> inputs) {
+    TF_ASSERT_OK_AND_ASSIGN(std::vector<Value> outputs,
+                            runner->Execute(inputs, RunContext{}));
+    ASSERT_EQ(outputs.size(), 2);
+    EXPECT_THAT(outputs[0].Get<HostBuffer>(), HostBufferEq(expected_out0));
+    EXPECT_THAT(outputs[1].Get<HostBuffer>(), HostBufferEq(expected_out1));
+  };
+
+  // All host inputs: optimizer optimizes both inputs.
+  run_and_verify({Value(host_arg0), Value(host_arg1)});
+  // Mixed (host, device): cache miss, optimizer skips arg 1.
+  run_and_verify({Value(host_arg0), Value(make_device_buffer(host_arg1))});
+  // Mixed (device, host): cache miss, optimizer skips arg 0.
+  run_and_verify({Value(make_device_buffer(host_arg0)), Value(host_arg1)});
+  // All device inputs: cache miss, optimizer skips both args.
+  run_and_verify({Value(make_device_buffer(host_arg0)),
+                  Value(make_device_buffer(host_arg1))});
+  // Repeat mixed (host, device): cache hit, optimizer is not called again.
+  run_and_verify({Value(host_arg0), Value(make_device_buffer(host_arg1))});
+
+  EXPECT_THAT(optimizer.optimize_calls(),
+              testing::ElementsAre(testing::IsEmpty(), testing::ElementsAre(1),
+                                   testing::ElementsAre(0),
+                                   testing::ElementsAre(0, 1)));
 }
 
 TEST_F(StableHloRunnerExecuteOptionsTest,
