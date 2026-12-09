@@ -38,6 +38,11 @@ class StablehloOptimizer {
   struct Args {
     // The indices of the arguments in the module that are variables.
     std::vector<int64_t> variable_indices;
+    // The indices of the arguments in the module that are not host buffers
+    // (e.g., `DeviceBuffer` inputs that bypass H2D transfer). Host-transfer
+    // input optimizations (such as R1 reshaping or host NCHW transposition)
+    // must skip these arguments.
+    std::vector<int64_t> non_host_input_indices;
     xla::CompileOptionsProto* compile_options = nullptr;
   };
   virtual ~StablehloOptimizer() = default;

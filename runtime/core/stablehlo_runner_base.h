@@ -467,39 +467,46 @@ class StableHloRunnerBase {
   };
 
   struct Key;
-  // In memory cache key that doesn't own the input shapes.
+  // In memory cache key that doesn't own the input shapes or placements.
   struct KeyView {
     KeyView(const Key& key);  // NOLINT
-    explicit KeyView(absl::Span<const xla::ifrt::Shape> input_shapes)
-        : input_shapes(input_shapes) {}
+    explicit KeyView(absl::Span<const xla::ifrt::Shape> input_shapes,
+                     absl::Span<const Placement> input_placements = {})
+        : input_shapes(input_shapes), input_placements(input_placements) {}
 
     template <typename H>
     friend H AbslHashValue(H h, const KeyView& key) {
       for (const auto& shape : key.input_shapes) {
         h = H::combine(std::move(h), shape.dims());
       }
-      return h;
+      return H::combine(std::move(h), key.input_placements);
     }
 
     friend bool operator==(const KeyView& x, const KeyView& y) {
-      return x.input_shapes == y.input_shapes;
+      return x.input_shapes == y.input_shapes &&
+             x.input_placements == y.input_placements;
     }
 
     absl::Span<const xla::ifrt::Shape> input_shapes;
+    absl::Span<const Placement> input_placements;
   };
 
-  // In memory cache key that owns the input shapes.
+  // In memory cache key that owns the input shapes and placements.
   struct Key {
-    explicit Key(absl::Span<const xla::ifrt::Shape> input_shapes)
-        : input_shapes(input_shapes.begin(), input_shapes.end()) {}
+    explicit Key(absl::Span<const xla::ifrt::Shape> input_shapes,
+                 absl::Span<const Placement> input_placements = {})
+        : input_shapes(input_shapes.begin(), input_shapes.end()),
+          input_placements(input_placements.begin(), input_placements.end()) {}
 
     template <typename H>
     friend H AbslHashValue(H h, const Key& key) {
-      return H::combine(std::move(h), KeyView(key.input_shapes));
+      return H::combine(std::move(h),
+                        KeyView(key.input_shapes, key.input_placements));
     }
 
     friend bool operator==(const Key& x, const Key& y) {
-      return KeyView(x.input_shapes) == KeyView(y.input_shapes);
+      return KeyView(x.input_shapes, x.input_placements) ==
+             KeyView(y.input_shapes, y.input_placements);
     }
 
     std::string DebugString() const {
@@ -507,6 +514,7 @@ class StableHloRunnerBase {
     }
 
     std::vector<xla::ifrt::Shape> input_shapes;
+    std::vector<Placement> input_placements;
   };
 
   // Key hash for heterogeneous lookups by key in absl containers.
@@ -534,16 +542,19 @@ class StableHloRunnerBase {
       std::optional<int64_t> callback_id = std::nullopt,
       Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance());
 
-  // Looks up the executable bundle in the cache, uses the shapes of the
-  // input (excluding the weights) to determine which executable to use. If not
-  // found, creates a new executable bundle and inserts it into the cache.
+  // Looks up the executable bundle in the cache, uses the shapes (and
+  // placements when an optimizer is active) of the input (excluding the
+  // weights) to determine which executable to use. If not found, creates a new
+  // executable bundle and inserts it into the cache.
   // Args
-  // - `input_shapes` and `input_dtypes` are the shapes and dtypes of the
-  // inputs (excluding the weights) irrespective of whether they are used by the
-  // module "main" function.
+  // - `input_shapes`, `input_dtypes`, and `input_placements` are the shapes,
+  // dtypes, and runtime placements (`kHost` for `HostBuffer`, `kDevice` for
+  // `DeviceBuffer`) of the inputs (excluding the weights) irrespective of
+  // whether they are used by the module "main" function.
   virtual tsl::Future<SharedCachedExecutableBundle> LookUpOrCreateExecutable(
       absl::Span<const xla::ifrt::Shape> input_shapes,
-      absl::Span<const xla::ifrt::DType> input_dtypes) = 0;
+      absl::Span<const xla::ifrt::DType> input_dtypes,
+      absl::Span<const Placement> input_placements = {}) = 0;
 
   // Initializes the runner. This is called right after the constructor.
   absl::Status Init(tsl::thread::ThreadPool* absl_nonnull thread_pool);
@@ -624,7 +635,8 @@ class StableHloRunnerBase {
 };
 
 inline StableHloRunnerBase::KeyView::KeyView(const Key& key)
-    : input_shapes(key.input_shapes) {}
+    : input_shapes(key.input_shapes),
+      input_placements(key.input_placements) {}
 
 }  // namespace xla_serving
 

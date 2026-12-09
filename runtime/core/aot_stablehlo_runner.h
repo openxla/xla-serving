@@ -64,7 +64,8 @@ class AotStableHloRunner : public StableHloRunnerBase {
 
   tsl::Future<SharedCachedExecutableBundle> LookUpOrCreateExecutable(
       absl::Span<const xla::ifrt::Shape> input_shapes,
-      absl::Span<const xla::ifrt::DType> input_dtypes) override;
+      absl::Span<const xla::ifrt::DType> input_dtypes,
+      absl::Span<const Placement> input_placements = {}) override;
 
   // Bootstraps the IFRT execution cache with pre-compiled AOT executable
   // bundles and directly synthesizes IFRT ShardingRefs statically, bypassing

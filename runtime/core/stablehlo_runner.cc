@@ -389,16 +389,23 @@ StableHloRunner::CreateExecutableSynchronously(
 tsl::Future<StableHloRunner::SharedCachedExecutableBundle>
 StableHloRunner::LookUpOrCreateExecutable(
     absl::Span<const xla::ifrt::Shape> input_shapes,
-    absl::Span<const xla::ifrt::DType> input_dtypes) {
+    absl::Span<const xla::ifrt::DType> input_dtypes,
+    absl::Span<const Placement> input_placements) {
   tsl::Promise<SharedCachedExecutableBundle> promise;
   tsl::Future<SharedCachedExecutableBundle> future;
   std::unique_ptr<LoadedStableHlo::ModuleBundle> module_bundle;
+  // Input placements only affect compilation when an optimizer is active,
+  // because host-transfer optimizations (such as R1 reshaping and host NCHW
+  // transposition) must skip non-host inputs.
+  const absl::Span<const Placement> cache_key_placements =
+      optimizer_ != nullptr ? input_placements : absl::Span<const Placement>{};
 
   {
     absl::MutexLock lock(mutex_);
 
     // Cache hit.
-    const auto it = executable_bundles_.find(KeyView(input_shapes));
+    const auto it =
+        executable_bundles_.find(KeyView(input_shapes, cache_key_placements));
     if (ABSL_PREDICT_TRUE(it != executable_bundles_.end())) {
       return it->second;
     }
@@ -415,7 +422,8 @@ StableHloRunner::LookUpOrCreateExecutable(
       return future;
     }
 
-    executable_bundles_.emplace(Key(input_shapes), future);
+    executable_bundles_.emplace(Key(input_shapes, cache_key_placements),
+                                future);
 
     // Look up the MLIR module bundle for the given input shapes, since
     // there might be multiple MLIR modules with different input shapes as
@@ -439,6 +447,16 @@ StableHloRunner::LookUpOrCreateExecutable(
   StablehloOptimizer::Args args;
   args.variable_indices.resize(module_bundle->input_offset);
   std::iota(args.variable_indices.begin(), args.variable_indices.end(), 0);
+  const int num_weights = loaded_stablehlo_->weight_specs().size();
+  for (int arg_idx = module_bundle->input_offset;
+       arg_idx < module_bundle->module_kept_var_indices.size(); ++arg_idx) {
+    const int user_input_idx =
+        module_bundle->module_kept_var_indices[arg_idx] - num_weights;
+    if (user_input_idx >= 0 && user_input_idx < input_placements.size() &&
+        input_placements[user_input_idx] != Placement::kHost) {
+      args.non_host_input_indices.push_back(arg_idx);
+    }
+  }
   if (compile_options_.has_value()) {
     args.compile_options = &*compile_options_;
   }
