@@ -15,6 +15,7 @@
 #include "runtime/core/loaded_stablehlo.h"  // from @xla_serving
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -237,13 +238,16 @@ absl::StatusOr<std::unique_ptr<LoadedStableHlo>> LoadedStableHlo::CreateForAot(
 
   TF_ASSIGN_OR_RETURN(std::vector<std::optional<ArgSpec>> weight_specs,
                       GetWeightSpecs(stablehlo, num_weights));
+  TF_ASSIGN_OR_RETURN(
+      std::vector<std::optional<int64_t>> user_input_upper_bounds,
+      GetUserInputUpperBounds(*stablehlo, num_weights, num_user_inputs));
 
   return absl::WrapUnique(new LoadedStableHlo(
       /*concrete_module_bundles=*/std::nullopt,
       /*symbolic_module_bundle=*/std::nullopt, std::move(weight_specs),
       /*output_specs=*/stablehlo->specs()[0].outputs,
       ExtractUserInputPlacements(*stablehlo, num_weights, num_user_inputs),
-      num_user_inputs, num_outputs,
+      std::move(user_input_upper_bounds), num_user_inputs, num_outputs,
       // TODO: Set has_streaming based on AOT executable metadata
       // when AOT + streaming execution is formally supported.
       /*has_streaming=*/false));
@@ -415,6 +419,10 @@ absl::StatusOr<std::unique_ptr<LoadedStableHlo>> LoadedStableHlo::Create(
   TF_RETURN_IF_ERROR(VerifyMultiBucketConsistency(
       stablehlo, num_weights, &num_user_inputs, &num_outputs));
 
+  TF_ASSIGN_OR_RETURN(
+      std::vector<std::optional<int64_t>> user_input_upper_bounds,
+      GetUserInputUpperBounds(*stablehlo, num_weights, num_user_inputs));
+
   bool has_streaming = false;
   if (symbolic_module_bundle.has_value()) {
     has_streaming =
@@ -432,7 +440,8 @@ absl::StatusOr<std::unique_ptr<LoadedStableHlo>> LoadedStableHlo::Create(
       std::move(concrete_module_bundles), std::move(symbolic_module_bundle),
       std::move(weight_specs), /*output_specs=*/stablehlo->specs()[0].outputs,
       ExtractUserInputPlacements(*stablehlo, num_weights, num_user_inputs),
-      num_user_inputs, num_outputs, has_streaming));
+      std::move(user_input_upper_bounds), num_user_inputs, num_outputs,
+      has_streaming));
 };
 
 absl::StatusOr<std::unique_ptr<LoadedStableHlo::ModuleBundle>>
