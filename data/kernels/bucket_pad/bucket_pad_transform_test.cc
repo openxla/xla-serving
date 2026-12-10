@@ -268,12 +268,35 @@ TEST(BucketPadTransformTest, ShapeInferenceBeyondLargestBucketIsUnknown) {
                        PropagateShape(*transform, xla::ifrt::Shape({64, 40})));
   EXPECT_EQ(out_spec.shape,
             PartialShapeOrDie({api::Dim::Static(64), api::Dim::Unknown()}));
+}
 
-  // So is a padded dimension of size 0.
-  ASSERT_OK_AND_ASSIGN(out_spec,
+TEST(BucketPadTransformTest, ShapeInferenceZeroPaddedDimResolvesToFirstBucket) {
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      BucketPadTransform::Create(/*target_dimensions=*/{16, 32}, /*axis=*/1));
+
+  ASSERT_OK_AND_ASSIGN(api::HostBufferSpec out_spec,
                        PropagateShape(*transform, xla::ifrt::Shape({64, 0})));
-  EXPECT_EQ(out_spec.shape,
-            PartialShapeOrDie({api::Dim::Static(64), api::Dim::Unknown()}));
+  EXPECT_EQ(out_spec.shape, xla::ifrt::Shape({64, 16}));
+
+  // Dynamic PartialShape with unknown outer dim and zero padded axis dim:
+  // [?, 0, 4] -> [?, 16, 4].
+  ASSERT_OK_AND_ASSIGN(
+      api::HostBufferSpec rank3_spec,
+      PropagateShape(*transform,
+                     PartialShapeOrDie({api::Dim::Unknown(), api::Dim::Static(0),
+                                        api::Dim::Static(4)})));
+  EXPECT_EQ(rank3_spec.shape,
+            PartialShapeOrDie({api::Dim::Unknown(), api::Dim::Static(16),
+                               api::Dim::Static(4)}));
+
+  // Resolving a static 0 to bucket 16 must reject shapes whose known product
+  // exceeds the PartialShape bound ([2^55, 0] -> [2^55, 16] = 2^59).
+  EXPECT_THAT(
+      PropagateShape(*transform,
+                     PartialShapeOrDie({api::Dim::Static(int64_t{1} << 55),
+                                        api::Dim::Static(0)})),
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(BucketPadTransformTest, ShapeInferenceForwardsScalar) {
@@ -489,6 +512,114 @@ TEST(BucketPadTransformTest, BoolPredSupport) {
   EXPECT_EQ(out_ptr[0], false);
   EXPECT_EQ(out_ptr[1], true);
   EXPECT_EQ(out_ptr[2], true);
+}
+
+TEST(BucketPadTransformTest, ZeroDimRank3AllEmptyCandidateBatch) {
+  // All-empty candidate batch [B=2, C=0, M=3] -> [2, 4, 3] filled with
+  // pad_value.
+  utils::DefaultValue pad_val;
+  pad_val.set_int_value(-7);
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      BucketPadTransform::Create(/*target_dimensions=*/{4, 8, 16}, /*axis=*/1,
+                                 pad_val));
+
+  xla_serving::HostBuffer input(xla::ifrt::DType(xla::ifrt::DType::kS32),
+                        xla::ifrt::Shape({2, 0, 3}));
+  ASSERT_OK_AND_ASSIGN(auto output, (*transform)(input));
+  EXPECT_EQ(output.shape().dims(), (std::vector<int64_t>{2, 4, 3}));
+  const int32_t* out_ptr = static_cast<const int32_t*>(output.base());
+  for (int i = 0; i < 2 * 4 * 3; ++i) {
+    EXPECT_EQ(out_ptr[i], -7) << "at index " << i;
+  }
+
+  // Trailing-axis (inner_size == 1) zero-dim input [3, 0] -> [3, 4].
+  utils::DefaultValue float_pad;
+  float_pad.set_float_value(2.5f);
+  ASSERT_OK_AND_ASSIGN(
+      auto tail_transform,
+      BucketPadTransform::Create(/*target_dimensions=*/{4, 8}, /*axis=*/-1,
+                                 float_pad));
+  xla_serving::HostBuffer tail_input(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                             xla::ifrt::Shape({3, 0}));
+  ASSERT_OK_AND_ASSIGN(auto tail_out, (*tail_transform)(tail_input));
+  EXPECT_EQ(tail_out.shape().dims(), (std::vector<int64_t>{3, 4}));
+  const float* tail_ptr = static_cast<const float*>(tail_out.base());
+  for (int i = 0; i < 12; ++i) {
+    EXPECT_FLOAT_EQ(tail_ptr[i], 2.5f) << "at index " << i;
+  }
+}
+
+TEST(BucketPadTransformTest, EmptyBatchOuterDimZeroSucceeds) {
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      BucketPadTransform::Create(/*target_dimensions=*/{4, 8}, /*axis=*/1));
+
+  // [B=0, C=0, M=3] -> [0, 4, 3]
+  xla_serving::HostBuffer empty_both(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                             xla::ifrt::Shape({0, 0, 3}));
+  ASSERT_OK_AND_ASSIGN(auto out_both, (*transform)(empty_both));
+  EXPECT_EQ(out_both.shape().dims(), (std::vector<int64_t>{0, 4, 3}));
+  EXPECT_EQ(out_both.shape().num_elements(), 0);
+
+  // [B=0, C=3, M=3] -> [0, 4, 3]
+  xla_serving::HostBuffer empty_batch(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                              xla::ifrt::Shape({0, 3, 3}));
+  ASSERT_OK_AND_ASSIGN(auto out_batch, (*transform)(empty_batch));
+  EXPECT_EQ(out_batch.shape().dims(), (std::vector<int64_t>{0, 4, 3}));
+  EXPECT_EQ(out_batch.shape().num_elements(), 0);
+}
+
+TEST(BucketPadTransformTest, InnerDimZeroSucceeds) {
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      BucketPadTransform::Create(/*target_dimensions=*/{4, 8}, /*axis=*/1));
+
+  // [B=2, C=3, M=0] -> [2, 4, 0]
+  xla_serving::HostBuffer empty_inner(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                              xla::ifrt::Shape({2, 3, 0}));
+  ASSERT_OK_AND_ASSIGN(auto out_inner, (*transform)(empty_inner));
+  EXPECT_EQ(out_inner.shape().dims(), (std::vector<int64_t>{2, 4, 0}));
+  EXPECT_EQ(out_inner.shape().num_elements(), 0);
+
+  // [B=2, C=0, M=0] -> [2, 4, 0]
+  xla_serving::HostBuffer empty_pad_and_inner(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                                      xla::ifrt::Shape({2, 0, 0}));
+  ASSERT_OK_AND_ASSIGN(auto out_both, (*transform)(empty_pad_and_inner));
+  EXPECT_EQ(out_both.shape().dims(), (std::vector<int64_t>{2, 4, 0}));
+  EXPECT_EQ(out_both.shape().num_elements(), 0);
+}
+
+TEST(BucketPadTransformTest, RejectsOversizedOutputShapeWithZeroDim) {
+  // Non-zero product of output dims [0, 16, 2^55] exceeds the shape element
+  // bound even though dim 0 is zero; ShapeUtils::MakeShape must return an
+  // error instead of crashing.
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      BucketPadTransform::Create(/*target_dimensions=*/{16}, /*axis=*/1));
+  ASSERT_OK_AND_ASSIGN(
+      xla_serving::HostBuffer input,
+      xla_serving::HostBuffer::Create(
+          xla::ifrt::DType(xla::ifrt::DType::kF32),
+          xla::ifrt::Shape({0, 1, int64_t{1} << 55})));
+  EXPECT_THAT((*transform)(input),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BucketPadTransformTest, RejectsOutputExceedingHostBufferMaxElements) {
+  // Valid empty input [0, 2^31] padded on axis 0 to bucket 16 produces
+  // [16, 2^31] = 2^35 elements, exceeding the HostBuffer element limit;
+  // HostBuffer::Create must return an error instead of crashing.
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      BucketPadTransform::Create(/*target_dimensions=*/{16}, /*axis=*/0));
+  ASSERT_OK_AND_ASSIGN(
+      xla_serving::HostBuffer input,
+      xla_serving::HostBuffer::Create(
+          xla::ifrt::DType(xla::ifrt::DType::kF32),
+          xla::ifrt::Shape({0, int64_t{1} << 31})));
+  EXPECT_THAT((*transform)(input),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

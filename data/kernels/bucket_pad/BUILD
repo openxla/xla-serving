@@ -40,6 +40,7 @@ cc_library(
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/types:span",
         "@xla//xla/python/ifrt",
+        "@xla_serving//data/kernels/util:shape_utils",
         "@xla_serving//data/processor/cc/api:registry",
         "@xla_serving//data/processor/cc/api:shape",
         "@xla_serving//data/processor/cc/api:transform_context",

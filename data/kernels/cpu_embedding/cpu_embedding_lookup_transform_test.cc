@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -39,6 +40,7 @@
 #include "data/processor/cc/api/shape.h"  // from @xla_serving
 #include "data/processor/cc/api/transform_context.h"  // from @xla_serving
 #include "data/processor/cc/api/value.h"  // from @xla_serving
+#include "data/processor/cc/core/transform.h"  // from @xla_serving
 #include "data/resource_manager/cc/asset.h"  // from @xla_serving
 #include "data/resource_manager/cc/resource.h"  // from @xla_serving
 #include "data/test_utils/shape.h"  // from @xla_serving
@@ -1177,6 +1179,539 @@ TEST(CpuEmbeddingLookupTransformTest,
   EXPECT_EQ(specs[0].shape,
             PartialShapeOrDie({api::Dim::Unknown(), api::Dim::Unknown(),
                                api::Dim::Static(3)}));
+}
+
+TEST(CpuEmbeddingLookupTransformTest,
+     Int64RowPointersUnweightedWithEmptyTrailingRows) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  auto* engine = resource->Get();
+
+  std::vector<float> table_data = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  ASSERT_OK_AND_ASSIGN(
+      auto table,
+      cpu_embedding::EmbeddingTable::Create(
+          "table1",
+          cpu_embedding::Array(absl::MakeConstSpan(table_data),
+                               cpu_embedding::Shape({2, 3})),
+          cpu_embedding::EmbeddingTable::CombineMode::kSum));
+  EXPECT_OK(engine->AddLocalTable("table1", std::move(table)));
+
+  cpu_embedding::FeatureSpec spec;
+  spec.name = "feature1";
+  spec.table_name = "table1";
+  EXPECT_OK(engine->RegisterFeatureSpec(spec));
+  resource->RegisterEmbeddingDim("feature1", 3);
+
+  ASSERT_OK_AND_ASSIGN(auto transform,
+                       CpuEmbeddingLookupTransform::Create(
+                           resource, std::vector<std::string>{"feature1"},
+                           /*dense_lookup=*/false));
+
+  // Batch of 4 rows:
+  // Row 0: [0, 1] -> [5, 7, 9]
+  // Row 1: [1]    -> [4, 5, 6]
+  // Row 2: [] (PAD_UP empty row) -> [0, 0, 0]
+  // Row 3: [] (PAD_UP empty row) -> [0, 0, 0]
+  std::vector<int32_t> ids_vec = {0, 1, 1};
+  std::vector<int64_t> rp_vec = {0, 2, 3, 3, 3};
+
+  xla_serving::HostBuffer ids_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                         xla::ifrt::Shape({3}));
+  absl::c_copy(ids_vec, reinterpret_cast<int32_t*>(ids_hb.base()));
+
+  xla_serving::HostBuffer rp_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS64),
+                        xla::ifrt::Shape({5}));
+  absl::c_copy(rp_vec, reinterpret_cast<int64_t*>(rp_hb.base()));
+
+  std::vector<api::Value> inputs;
+  inputs.push_back(api::Value(std::vector<xla_serving::HostBuffer>{std::move(ids_hb)}));
+  inputs.push_back(api::Value(std::vector<xla_serving::HostBuffer>{std::move(rp_hb)}));
+  // Empty weights vector for unweighted CSR lookup.
+  inputs.push_back(api::Value(std::vector<xla_serving::HostBuffer>{}));
+
+  api::ExecuteContext context;
+  context.inputs = inputs;
+  ASSERT_OK(transform->Execute(context));
+
+  ASSERT_EQ(context.outputs.size(), 1);
+  auto out_vector = context.outputs[0].Get<std::vector<xla_serving::HostBuffer>>();
+  ASSERT_EQ(out_vector.size(), 1);
+  EXPECT_EQ(out_vector[0].shape(), xla::ifrt::Shape({4, 3}));
+  const float* out_data = reinterpret_cast<const float*>(out_vector[0].base());
+  std::vector<float> output_vec(out_data, out_data + 12);
+  EXPECT_THAT(output_vec,
+              ElementsAre(FloatEq(5.0f), FloatEq(7.0f), FloatEq(9.0f),
+                          FloatEq(4.0f), FloatEq(5.0f), FloatEq(6.0f),
+                          FloatEq(0.0f), FloatEq(0.0f), FloatEq(0.0f),
+                          FloatEq(0.0f), FloatEq(0.0f), FloatEq(0.0f)));
+}
+
+TEST(CpuEmbeddingLookupTransformTest, Int64RowPointersAllEmptyBatch) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  auto* engine = resource->Get();
+
+  std::vector<float> table_data = {1.0f, 2.0f};
+  ASSERT_OK_AND_ASSIGN(
+      auto table,
+      cpu_embedding::EmbeddingTable::Create(
+          "table1",
+          cpu_embedding::Array(absl::MakeConstSpan(table_data),
+                               cpu_embedding::Shape({1, 2})),
+          cpu_embedding::EmbeddingTable::CombineMode::kMean));
+  EXPECT_OK(engine->AddLocalTable("table1", std::move(table)));
+
+  cpu_embedding::FeatureSpec spec;
+  spec.name = "feature1";
+  spec.table_name = "table1";
+  EXPECT_OK(engine->RegisterFeatureSpec(spec));
+  resource->RegisterEmbeddingDim("feature1", 2);
+
+  ASSERT_OK_AND_ASSIGN(auto transform,
+                       CpuEmbeddingLookupTransform::Create(
+                           resource, std::vector<std::string>{"feature1"},
+                           /*dense_lookup=*/false));
+
+  xla_serving::HostBuffer ids_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                         xla::ifrt::Shape({0}));
+  std::vector<int64_t> rp_vec = {0, 0, 0};
+  xla_serving::HostBuffer rp_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS64),
+                        xla::ifrt::Shape({3}));
+  absl::c_copy(rp_vec, reinterpret_cast<int64_t*>(rp_hb.base()));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto outputs,
+      (*transform)({std::move(ids_hb)}, {std::move(rp_hb)}, /*weights=*/{}));
+  ASSERT_EQ(outputs.size(), 1);
+  EXPECT_EQ(outputs[0].shape(), xla::ifrt::Shape({2, 2}));
+  const float* out_data = reinterpret_cast<const float*>(outputs[0].base());
+  EXPECT_THAT(std::vector<float>(out_data, out_data + 4),
+              ElementsAre(FloatEq(0.0f), FloatEq(0.0f), FloatEq(0.0f),
+                          FloatEq(0.0f)));
+}
+
+TEST(CpuEmbeddingLookupTransformTest, Int64RowPointersOutOfRangeFails) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  auto* engine = resource->Get();
+
+  std::vector<float> table_data = {1.0f, 2.0f};
+  ASSERT_OK_AND_ASSIGN(
+      auto table,
+      cpu_embedding::EmbeddingTable::Create(
+          "table1",
+          cpu_embedding::Array(absl::MakeConstSpan(table_data),
+                               cpu_embedding::Shape({1, 2}))));
+  EXPECT_OK(engine->AddLocalTable("table1", std::move(table)));
+
+  cpu_embedding::FeatureSpec spec;
+  spec.name = "feature1";
+  spec.table_name = "table1";
+  EXPECT_OK(engine->RegisterFeatureSpec(spec));
+  resource->RegisterEmbeddingDim("feature1", 2);
+
+  ASSERT_OK_AND_ASSIGN(auto transform,
+                       CpuEmbeddingLookupTransform::Create(
+                           resource, std::vector<std::string>{"feature1"},
+                           /*dense_lookup=*/false));
+
+  // Negative int64 row pointer fails.
+  {
+    std::vector<int32_t> ids_vec = {0};
+    xla_serving::HostBuffer ids_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                           xla::ifrt::Shape({1}));
+    absl::c_copy(ids_vec, reinterpret_cast<int32_t*>(ids_hb.base()));
+
+    std::vector<int64_t> rp_vec = {0, -1, 1};
+    xla_serving::HostBuffer rp_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS64),
+                          xla::ifrt::Shape({3}));
+    absl::c_copy(rp_vec, reinterpret_cast<int64_t*>(rp_hb.base()));
+
+    EXPECT_THAT((*transform)({std::move(ids_hb)}, {std::move(rp_hb)}, {}),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       testing::HasSubstr("out of int32 range")));
+  }
+
+  // Overflow (> INT32_MAX) int64 row pointer fails.
+  {
+    std::vector<int32_t> ids_vec = {0};
+    xla_serving::HostBuffer ids_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                           xla::ifrt::Shape({1}));
+    absl::c_copy(ids_vec, reinterpret_cast<int32_t*>(ids_hb.base()));
+
+    const int64_t overflow_val =
+        static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
+    std::vector<int64_t> rp_vec = {0, overflow_val};
+    xla_serving::HostBuffer rp_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS64),
+                          xla::ifrt::Shape({2}));
+    absl::c_copy(rp_vec, reinterpret_cast<int64_t*>(rp_hb.base()));
+
+    EXPECT_THAT((*transform)({std::move(ids_hb)}, {std::move(rp_hb)}, {}),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       testing::HasSubstr("out of int32 range")));
+  }
+}
+
+TEST(CpuEmbeddingLookupTransformTest, UnweightedCsrMultiTableSumMeanSqrtN) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  auto* engine = resource->Get();
+
+  std::vector<float> table_data = {2.0f, 4.0f, 6.0f, 8.0f};
+  auto register_table = [&](absl::string_view name,
+                            cpu_embedding::EmbeddingTable::CombineMode mode) {
+    auto table = cpu_embedding::EmbeddingTable::Create(
+        std::string(name),
+        cpu_embedding::Array(absl::MakeConstSpan(table_data),
+                             cpu_embedding::Shape({2, 2})),
+        mode);
+    ASSERT_OK(table.status());
+    ASSERT_OK(engine->AddLocalTable(std::string(name), std::move(*table)));
+    cpu_embedding::FeatureSpec spec;
+    spec.name = std::string(name);
+    spec.table_name = std::string(name);
+    ASSERT_OK(engine->RegisterFeatureSpec(spec));
+    resource->RegisterEmbeddingDim(name, 2);
+  };
+
+  register_table("sum_feat", cpu_embedding::EmbeddingTable::CombineMode::kSum);
+  register_table("mean_feat",
+                 cpu_embedding::EmbeddingTable::CombineMode::kMean);
+  register_table("sqrtn_feat",
+                 cpu_embedding::EmbeddingTable::CombineMode::kSqrtN);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      CpuEmbeddingLookupTransform::Create(
+          resource,
+          std::vector<std::string>{"sum_feat", "mean_feat", "sqrtn_feat"},
+          /*dense_lookup=*/false));
+
+  auto make_ids = [](const std::vector<int32_t>& vals) {
+    xla_serving::HostBuffer hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                       xla::ifrt::Shape({static_cast<int64_t>(vals.size())}));
+    absl::c_copy(vals, reinterpret_cast<int32_t*>(hb.base()));
+    return hb;
+  };
+  auto make_rp64 = [](const std::vector<int64_t>& vals) {
+    xla_serving::HostBuffer hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS64),
+                       xla::ifrt::Shape({static_cast<int64_t>(vals.size())}));
+    absl::c_copy(vals, reinterpret_cast<int64_t*>(hb.base()));
+    return hb;
+  };
+
+  // 4 elements in row 0 ({0, 0, 1, 1} -> sum=[16, 24], mean=[4, 6],
+  // sqrt_n=[8, 12]), empty row 1 (-> [0, 0]).
+  std::vector<int32_t> ids_vals = {0, 0, 1, 1};
+  std::vector<int64_t> rp_vals = {0, 4, 4};
+
+  ASSERT_OK_AND_ASSIGN(
+      auto outputs,
+      (*transform)({make_ids(ids_vals), make_ids(ids_vals), make_ids(ids_vals)},
+                   {make_rp64(rp_vals), make_rp64(rp_vals), make_rp64(rp_vals)},
+                   /*weights=*/{}));
+  ASSERT_EQ(outputs.size(), 3);
+
+  const float* sum_ptr = reinterpret_cast<const float*>(outputs[0].base());
+  EXPECT_THAT(std::vector<float>(sum_ptr, sum_ptr + 4),
+              ElementsAre(FloatEq(16.0f), FloatEq(24.0f), FloatEq(0.0f),
+                          FloatEq(0.0f)));
+
+  const float* mean_ptr = reinterpret_cast<const float*>(outputs[1].base());
+  EXPECT_THAT(std::vector<float>(mean_ptr, mean_ptr + 4),
+              ElementsAre(FloatEq(4.0f), FloatEq(6.0f), FloatEq(0.0f),
+                          FloatEq(0.0f)));
+
+  const float* sqrtn_ptr = reinterpret_cast<const float*>(outputs[2].base());
+  EXPECT_THAT(std::vector<float>(sqrtn_ptr, sqrtn_ptr + 4),
+              ElementsAre(FloatEq(8.0f), FloatEq(12.0f), FloatEq(0.0f),
+                          FloatEq(0.0f)));
+}
+
+TEST(CpuEmbeddingLookupTransformTest, SparseWeightsBufferCountMismatchFails) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      CpuEmbeddingLookupTransform::Create(
+          resource, std::vector<std::string>{"feat1", "feat2"},
+          /*dense_lookup=*/false));
+
+  xla_serving::HostBuffer ids1(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                       xla::ifrt::Shape({1}));
+  xla_serving::HostBuffer ids2(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                       xla::ifrt::Shape({1}));
+  xla_serving::HostBuffer rp1(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                      xla::ifrt::Shape({2}));
+  xla_serving::HostBuffer rp2(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                      xla::ifrt::Shape({2}));
+  xla_serving::HostBuffer w1(xla::ifrt::DType(xla::ifrt::DType::Kind::kF32),
+                     xla::ifrt::Shape({1}));
+
+  EXPECT_THAT(
+      (*transform)({std::move(ids1), std::move(ids2)},
+                   {std::move(rp1), std::move(rp2)}, {std::move(w1)}),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             testing::HasSubstr("expected 0 or 2 weights")));
+}
+
+TEST(CpuEmbeddingLookupTransformTest, DenseExecute1DUnivalentIds) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  auto* engine = resource->Get();
+
+  std::vector<float> table_data = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  ASSERT_OK_AND_ASSIGN(
+      auto table,
+      cpu_embedding::EmbeddingTable::Create(
+          "table1",
+          cpu_embedding::Array(absl::MakeConstSpan(table_data),
+                               cpu_embedding::Shape({2, 3})),
+          cpu_embedding::EmbeddingTable::CombineMode::kMean));
+  EXPECT_OK(engine->AddLocalTable("table1", std::move(table)));
+
+  cpu_embedding::FeatureSpec spec;
+  spec.name = "feature1";
+  spec.table_name = "table1";
+  EXPECT_OK(engine->RegisterFeatureSpec(spec));
+  resource->RegisterEmbeddingDim("feature1", 3);
+
+  ASSERT_OK_AND_ASSIGN(auto transform,
+                       CpuEmbeddingLookupTransform::Create(
+                           resource, std::vector<std::string>{"feature1"},
+                           /*dense_lookup=*/true));
+
+  // Signature propagation on 1D [B] and [Unknown] dense IDs.
+  ASSERT_OK_AND_ASSIGN(
+      auto static_specs,
+      PropagateIdsShape(*transform, /*num_features=*/1, xla::ifrt::Shape({3})));
+  ASSERT_EQ(static_specs.size(), 1);
+  EXPECT_EQ(static_specs[0].shape,
+            PartialShapeOrDie({api::Dim::Unknown(), api::Dim::Static(3)}));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto dynamic_specs,
+      PropagateIdsShape(*transform, /*num_features=*/1,
+                        PartialShapeOrDie({api::Dim::Unknown()})));
+  ASSERT_EQ(dynamic_specs.size(), 1);
+  EXPECT_EQ(dynamic_specs[0].shape,
+            PartialShapeOrDie({api::Dim::Unknown(), api::Dim::Static(3)}));
+
+  // Execute with 1D int32 IDs [3] including ID 0.
+  std::vector<int32_t> ids_s32 = {0, 1, 0};
+  xla_serving::HostBuffer hb_s32(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                         xla::ifrt::Shape({3}));
+  absl::c_copy(ids_s32, reinterpret_cast<int32_t*>(hb_s32.base()));
+
+  ASSERT_OK_AND_ASSIGN(auto out_s32,
+                       (*transform)({std::move(hb_s32)}, {}, {}));
+  ASSERT_EQ(out_s32.size(), 1);
+  EXPECT_EQ(out_s32[0].shape(), xla::ifrt::Shape({3, 3}));
+  const float* ptr_s32 = reinterpret_cast<const float*>(out_s32[0].base());
+  EXPECT_THAT(std::vector<float>(ptr_s32, ptr_s32 + 9),
+              ElementsAre(FloatEq(1.0f), FloatEq(2.0f), FloatEq(3.0f),
+                          FloatEq(4.0f), FloatEq(5.0f), FloatEq(6.0f),
+                          FloatEq(1.0f), FloatEq(2.0f), FloatEq(3.0f)));
+
+  // Execute with 1D int64 IDs [2].
+  std::vector<int64_t> ids_s64 = {1, 0};
+  xla_serving::HostBuffer hb_s64(xla::ifrt::DType(xla::ifrt::DType::Kind::kS64),
+                         xla::ifrt::Shape({2}));
+  absl::c_copy(ids_s64, reinterpret_cast<int64_t*>(hb_s64.base()));
+
+  ASSERT_OK_AND_ASSIGN(auto out_s64,
+                       (*transform)({std::move(hb_s64)}, {}, {}));
+  ASSERT_EQ(out_s64.size(), 1);
+  EXPECT_EQ(out_s64[0].shape(), xla::ifrt::Shape({2, 3}));
+  const float* ptr_s64 = reinterpret_cast<const float*>(out_s64[0].base());
+  EXPECT_THAT(std::vector<float>(ptr_s64, ptr_s64 + 6),
+              ElementsAre(FloatEq(4.0f), FloatEq(5.0f), FloatEq(6.0f),
+                          FloatEq(1.0f), FloatEq(2.0f), FloatEq(3.0f)));
+}
+
+TEST(CpuEmbeddingLookupTransformTest, DenseExecuteInvalidRankFails) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  ASSERT_OK_AND_ASSIGN(auto transform,
+                       CpuEmbeddingLookupTransform::Create(
+                           resource, std::vector<std::string>{"feature1"},
+                           /*dense_lookup=*/true));
+
+  xla_serving::HostBuffer scalar_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                            xla::ifrt::Shape({}));
+  *reinterpret_cast<int32_t*>(scalar_hb.base()) = 0;
+  EXPECT_THAT((*transform)({std::move(scalar_hb)}, {}, {}),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     testing::HasSubstr("1D [batch_size] or 2D")));
+
+  xla_serving::HostBuffer rank3_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                           xla::ifrt::Shape({1, 1, 1}));
+  *reinterpret_cast<int32_t*>(rank3_hb.base()) = 0;
+  EXPECT_THAT((*transform)({std::move(rank3_hb)}, {}, {}),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     testing::HasSubstr("1D [batch_size] or 2D")));
+}
+
+TEST(CpuEmbeddingLookupTransformTest,
+     SparseEdgeCasesNullEmptyIdsUnalignedBuffersAndInt64Validation) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  auto* engine = resource->Get();
+
+  std::vector<float> table_data = {1.0f, 2.0f, 10.0f, 20.0f};
+  ASSERT_OK_AND_ASSIGN(auto table,
+                       cpu_embedding::EmbeddingTable::Create(
+                           "table1",
+                           cpu_embedding::Array(absl::MakeConstSpan(table_data),
+                                                cpu_embedding::Shape({2, 2})),
+                           cpu_embedding::EmbeddingTable::CombineMode::kSum));
+  EXPECT_OK(engine->AddLocalTable("table1", std::move(table)));
+  cpu_embedding::FeatureSpec spec;
+  spec.name = "feature1";
+  spec.table_name = "table1";
+  EXPECT_OK(engine->RegisterFeatureSpec(spec));
+  resource->RegisterEmbeddingDim("feature1", 2);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      CpuEmbeddingLookupTransform::Create(
+          resource, std::vector<std::string>{"feature1"},
+          /*dense_lookup=*/false, std::vector<std::string>{"feature1_out"},
+          /*embedding_dim=*/2));
+
+  // Explicitly null-backed zero-element ids buffer succeeds with zero outputs.
+  {
+    xla_serving::HostBuffer null_empty_ids(nullptr,
+                                   xla::ifrt::DType(xla::ifrt::DType::kS32),
+                                   xla::ifrt::Shape({0}), nullptr);
+    xla_serving::HostBuffer rp_hb(xla::ifrt::DType(xla::ifrt::DType::kS64),
+                          xla::ifrt::Shape({3}));
+    auto rp = rp_hb.flat<int64_t>();
+    rp(0) = 0;
+    rp(1) = 0;
+    rp(2) = 0;
+    ASSERT_OK_AND_ASSIGN(
+        auto out, (*transform)({std::move(null_empty_ids)}, {rp_hb}, {}));
+    ASSERT_EQ(out.size(), 1);
+    const float* p = reinterpret_cast<const float*>(out[0].base());
+    EXPECT_THAT(std::vector<float>(p, p + 4),
+                ElementsAre(FloatEq(0.0f), FloatEq(0.0f), FloatEq(0.0f),
+                            FloatEq(0.0f)));
+  }
+
+  // Uninitialized row_pointers buffer fails cleanly with InvalidArgument.
+  {
+    xla_serving::HostBuffer ids_hb(xla::ifrt::DType(xla::ifrt::DType::kS32),
+                           xla::ifrt::Shape({1}));
+    ids_hb.flat<int32_t>()(0) = 0;
+    EXPECT_THAT((*transform)({std::move(ids_hb)}, {xla_serving::HostBuffer()}, {}),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Weighted int64 CSR with element-aligned but non-Eigen-aligned buffers.
+  {
+    alignas(64) int32_t ids_storage[3] = {99, 0, 1};
+    alignas(64) int64_t rp_storage[4] = {99, 0, 2, 2};
+    alignas(64) float w_storage[3] = {99.0f, 2.0f, 0.5f};
+    xla_serving::HostBuffer ids_hb(ids_storage + 1,
+                           xla::ifrt::DType(xla::ifrt::DType::kS32),
+                           xla::ifrt::Shape({2}), nullptr);
+    xla_serving::HostBuffer rp_hb(rp_storage + 1,
+                          xla::ifrt::DType(xla::ifrt::DType::kS64),
+                          xla::ifrt::Shape({3}), nullptr);
+    xla_serving::HostBuffer w_hb(w_storage + 1,
+                         xla::ifrt::DType(xla::ifrt::DType::kF32),
+                         xla::ifrt::Shape({2}), nullptr);
+    ASSERT_OK_AND_ASSIGN(auto out,
+                         (*transform)({std::move(ids_hb)}, {std::move(rp_hb)},
+                                      {std::move(w_hb)}));
+    ASSERT_EQ(out.size(), 1);
+    const float* p = reinterpret_cast<const float*>(out[0].base());
+    EXPECT_THAT(std::vector<float>(p, p + 4),
+                ElementsAre(FloatEq(7.0f), FloatEq(14.0f), FloatEq(0.0f),
+                            FloatEq(0.0f)));
+  }
+
+  // Non-monotonic int64 row pointers fail.
+  {
+    std::vector<int32_t> ids = {0, 1};
+    std::vector<int64_t> bad_rp = {0, 2, 1, 2};
+    xla_serving::HostBuffer ids_hb(ids.data(), xla::ifrt::DType(xla::ifrt::DType::kS32),
+                           xla::ifrt::Shape({2}), nullptr);
+    xla_serving::HostBuffer rp_hb(bad_rp.data(),
+                          xla::ifrt::DType(xla::ifrt::DType::kS64),
+                          xla::ifrt::Shape({4}), nullptr);
+    EXPECT_THAT((*transform)({std::move(ids_hb)}, {std::move(rp_hb)}, {}),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Endpoint-mismatched int64 row pointers (non-zero start and wrong end) fail.
+  for (const std::vector<int64_t>& bad_rp :
+       std::vector<std::vector<int64_t>>{{1, 2}, {0, 1}}) {
+    std::vector<int32_t> ids = {0, 1};
+    xla_serving::HostBuffer ids_hb(ids.data(), xla::ifrt::DType(xla::ifrt::DType::kS32),
+                           xla::ifrt::Shape({2}), nullptr);
+    xla_serving::HostBuffer rp_hb(const_cast<int64_t*>(bad_rp.data()),
+                          xla::ifrt::DType(xla::ifrt::DType::kS64),
+                          xla::ifrt::Shape({2}), nullptr);
+    EXPECT_THAT((*transform)({std::move(ids_hb)}, {std::move(rp_hb)}, {}),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST(CpuEmbeddingLookupTransformTest, SerializationAndDeserialization) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  auto* engine = resource->Get();
+
+  std::vector<float> table_data = {1.0f, 2.0f, 3.0f, 4.0f};
+  ASSERT_OK_AND_ASSIGN(
+      auto table,
+      cpu_embedding::EmbeddingTable::Create(
+          "table1",
+          cpu_embedding::Array(absl::MakeConstSpan(table_data),
+                               cpu_embedding::Shape({2, 2})),
+          cpu_embedding::EmbeddingTable::CombineMode::kSum));
+  EXPECT_OK(engine->AddLocalTable("table1", std::move(table)));
+  cpu_embedding::FeatureSpec spec;
+  spec.name = "feature1";
+  spec.table_name = "table1";
+  EXPECT_OK(engine->RegisterFeatureSpec(spec));
+  resource->RegisterEmbeddingDim("feature1", 2);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto orig,
+      CpuEmbeddingLookupTransform::Create(
+          resource, std::vector<std::string>{"feature1"},
+          /*dense_lookup=*/false, std::vector<std::string>{"feature1_out"},
+          /*embedding_dim=*/2));
+
+  ASSERT_OK_AND_ASSIGN(auto proto_config, orig->ToProto());
+  EXPECT_EQ(proto_config.op_name(), "CpuEmbeddingLookupTransform");
+
+  ASSERT_OK_AND_ASSIGN(
+      auto deserialized_base,
+      TransformBase::FromProto(proto_config, /*resources=*/{resource}));
+  auto* deserialized =
+      dynamic_cast<CpuEmbeddingLookupTransform*>(deserialized_base.get());
+  ASSERT_NE(deserialized, nullptr);
+
+  std::vector<int32_t> ids_vec = {0, 1};
+  std::vector<int64_t> rp_vec = {0, 2};
+  xla_serving::HostBuffer ids_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                         xla::ifrt::Shape({2}));
+  absl::c_copy(ids_vec, reinterpret_cast<int32_t*>(ids_hb.base()));
+  xla_serving::HostBuffer rp_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS64),
+                        xla::ifrt::Shape({2}));
+  absl::c_copy(rp_vec, reinterpret_cast<int64_t*>(rp_hb.base()));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto outputs, (*deserialized)({std::move(ids_hb)}, {std::move(rp_hb)}, {}));
+  ASSERT_EQ(outputs.size(), 1);
+  const float* out_ptr = reinterpret_cast<const float*>(outputs[0].base());
+  EXPECT_THAT(std::vector<float>(out_ptr, out_ptr + 2),
+              ElementsAre(FloatEq(4.0f), FloatEq(6.0f)));
 }
 }  // namespace
 }  // namespace composite
