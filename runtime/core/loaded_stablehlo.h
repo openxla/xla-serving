@@ -15,6 +15,7 @@
 #ifndef XLA_SERVING_RUNTIME_LOADED_STABLEHLO_H_
 #define XLA_SERVING_RUNTIME_LOADED_STABLEHLO_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -130,6 +131,13 @@ class LoadedStableHlo {
     return user_input_placements_;
   }
 
+  // Returns the upper bound of each user input (excluding weights): the size
+  // of its leading dimension if that dimension is marked as an upper bound
+  // (`ArgSpec::leading_dim_is_upper_bound`), and `std::nullopt` otherwise.
+  const std::vector<std::optional<int64_t>>& user_input_upper_bounds() const {
+    return user_input_upper_bounds_;
+  }
+
   // Returns the number of weights irrespective of whether they are passed to
   // the main function in MLIR module or not.
   int num_weights() const { return weight_specs_.size(); }
@@ -162,12 +170,14 @@ class LoadedStableHlo {
       std::vector<std::optional<ArgSpec>> weight_specs,
       std::vector<ArgSpec> output_specs,
       std::vector<std::optional<Placement>> user_input_placements,
+      std::vector<std::optional<int64_t>> user_input_upper_bounds,
       int num_user_inputs, int num_outputs, bool has_streaming)
       : concrete_module_bundles_(std::move(concrete_module_bundles)),
         symbolic_module_bundle_(std::move(symbolic_module_bundle)),
         weight_specs_(std::move(weight_specs)),
         output_specs_(std::move(output_specs)),
         user_input_placements_(std::move(user_input_placements)),
+        user_input_upper_bounds_(std::move(user_input_upper_bounds)),
         num_user_inputs_(num_user_inputs),
         num_outputs_(num_outputs),
         has_streaming_(has_streaming) {}
@@ -195,6 +205,10 @@ class LoadedStableHlo {
 
   // Placement metadata for each user input (excluding weights).
   const std::vector<std::optional<Placement>> user_input_placements_;
+
+  // Upper bound of each user input (excluding weights). `std::nullopt` if the
+  // leading dimension of the input is not marked as an upper bound.
+  const std::vector<std::optional<int64_t>> user_input_upper_bounds_;
 
   // Number of user-provided inputs to the model (excluding weights and any
   // system-added inputs like streaming request IDs). This should be the same

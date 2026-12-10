@@ -73,6 +73,11 @@ struct ModelIoMetadata {
   int64_t num_user_inputs = 0;
   int64_t num_outputs = 0;
   bool has_streaming = false;
+  // The upper bound of each user input: the size of its leading dimension that
+  // the model is compiled for, if that dimension is marked as an upper bound
+  // (`ArgSpec::leading_dim_is_upper_bound`), and `std::nullopt` otherwise. Has
+  // one entry per user input.
+  std::vector<std::optional<int64_t>> user_input_upper_bounds;
 
   static absl::StatusOr<ModelIoMetadata> CreateFromStableHlo(
       const StableHlo& stablehlo, int num_weights);

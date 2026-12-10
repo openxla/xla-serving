@@ -15,7 +15,9 @@
 #ifndef XLA_SERVING_RUNTIME_STABLEHLO_H_
 #define XLA_SERVING_RUNTIME_STABLEHLO_H_
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -102,6 +104,19 @@ class StableHlo {
   // JAX function which can be either a concrete or a polymorphic function.
   const std::vector<Spec> specs_;
 };
+
+// Returns the upper bound of each user input of `stablehlo`: the size of the
+// input's leading dimension if that dimension is marked as an upper bound
+// (`ArgSpec::leading_dim_is_upper_bound`), and `std::nullopt` otherwise. The
+// user inputs are the `num_user_inputs` inputs that follow the first
+// `num_weights` inputs of each shape bucket (`StableHlo::Spec`). Every bucket
+// must have at least `num_weights + num_user_inputs` inputs.
+//
+// Returns an error if the leading dimension of a marked input has no known
+// size, or if an input has different upper bounds in different shape buckets,
+// which is not supported yet.
+absl::StatusOr<std::vector<std::optional<int64_t>>> GetUserInputUpperBounds(
+    const StableHlo& stablehlo, int num_weights, int num_user_inputs);
 
 }  // namespace xla_serving
 
