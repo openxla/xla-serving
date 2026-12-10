@@ -47,6 +47,7 @@
 #include "runtime/core/h2d_transfer_executor.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/host_buffer_converter.h"  // from @xla_serving
+#include "runtime/core/host_buffer_utils.h"  // from @xla_serving
 #include "runtime/core/ifrt_loaded_variable_registry.h"  // from @xla_serving
 #include "runtime/core/sharding_utils.h"  // from @xla_serving
 #include "runtime/core/stablehlo.h"  // from @xla_serving
@@ -127,6 +128,127 @@ absl::Status ValidateDeviceBufferInput(const xla::ifrt::Array& original_input,
         "StableHloRunner to perform the reshape via host memory."));
   }
   return absl::OkStatus();
+}
+
+// Returns true if a host buffer of `shape` fits `static_shape`: it has the same
+// rank, at most as many rows, and the same other dimensions. Its data is then
+// the first rows of an array of `static_shape`, which must have a leading
+// dimension.
+bool FitsStaticShape(const xla::ifrt::Shape& shape,
+                     const xla::ifrt::Shape& static_shape) {
+  const absl::Span<const int64_t> dims = shape.dims();
+  const absl::Span<const int64_t> static_dims = static_shape.dims();
+  DCHECK(!static_dims.empty());
+  return dims.size() == static_dims.size() && dims[0] <= static_dims[0] &&
+         dims.subspan(1) == static_dims.subspan(1);
+}
+
+// Checks a host buffer of `shape` that is passed for upper-bound input
+// `input_idx`. It must fit `static_shape`, and may only have fewer rows than it
+// if `allow_short_inputs` (`ExecuteOptions::allow_short_inputs`).
+absl::Status ValidateUpperBoundInput(int input_idx,
+                                     const xla::ifrt::Shape& shape,
+                                     const xla::ifrt::Shape& static_shape,
+                                     bool allow_short_inputs) {
+  if (!FitsStaticShape(shape, static_shape)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Input #", input_idx, " of shape ", shape,
+        " does not fit its static shape ", static_shape,
+        ": it must have the same rank, at most as many rows, and the same "
+        "other dimensions."));
+  }
+  if (shape != static_shape && !allow_short_inputs) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Input #", input_idx, " of shape ", shape,
+        " has fewer rows than its static shape ", static_shape,
+        ". Only a caller that discards what the model computes from the "
+        "missing rows may pass such an input, by setting "
+        "`ExecuteOptions::allow_short_inputs`."));
+  }
+  return absl::OkStatus();
+}
+
+// Returns true if the elements of `host_buffer` are dense and in row-major
+// order, so that the same bytes can be read with another shape.
+bool IsDenseRowMajor(const HostBuffer& host_buffer) {
+  return !host_buffer.byte_strides().has_value() ||
+         host_buffer.byte_strides() ==
+             CreateDefaultStrides(host_buffer.shape().dims(),
+                                  host_buffer.storage_dtype());
+}
+
+// Returns the host buffer to transfer for `input`, which is passed for user
+// input `input_idx` and has fewer rows than `static_shape`. Its rows must
+// become the first rows of an array of `target_shape`, the shape of its
+// executable parameter. So `input` is returned as it is, or flattened to rank 1
+// if the optimized module takes it flattened and its data is dense and
+// row-major. A host transpose of the input is not supported.
+absl::StatusOr<HostBuffer> PrepareShortInput(
+    HostBuffer input, int input_idx, const xla::ifrt::Shape& static_shape,
+    const xla::ifrt::Shape& target_shape, bool has_host_transpose) {
+  if (has_host_transpose) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Input #", input_idx, " of shape ", input.shape(),
+        " has fewer rows than its static shape ", static_shape,
+        ", but the optimized module expects it to be transposed on the host. "
+        "Host transposes are not supported for such inputs."));
+  }
+  if (target_shape == static_shape) {
+    return input;
+  }
+  const bool is_flattened =
+      target_shape.dims().size() == 1 &&
+      target_shape.num_elements() == static_shape.num_elements();
+  if (!is_flattened || !IsDenseRowMajor(input)) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Input #", input_idx, " of shape ", input.shape(),
+        " has fewer rows than its static shape ", static_shape,
+        ", but the optimized module expects shape ", target_shape,
+        ". Such an input can only be flattened to rank 1, and only if its "
+        "data is dense and row-major."));
+  }
+  return HostBuffer(input.base(), input.dtype(),
+                    xla::ifrt::Shape({input.shape().num_elements()}),
+                    input.owner());
+}
+
+// Returns true if `sharding` places the whole array on one device. The
+// sharding of an executable argument is either a `SingleDeviceSharding` or
+// spans every device of a runner with several devices
+// (`sharding_internal::ToIfrtSharding()`), so counting its devices is enough.
+bool IsOnOneDevice(const xla::ifrt::Sharding& sharding) {
+  return sharding.devices()->size() == 1;
+}
+
+// Returns the static shape of user input `input_idx` in the shape bucket that
+// `arg_spec` is from: its shape there if its leading dimension is marked as an
+// upper bound, and `std::nullopt` otherwise. An upper-bound input must have a
+// leading dimension and a concrete shape.
+absl::StatusOr<std::optional<xla::ifrt::Shape>> GetStaticShape(
+    const ArgSpec& arg_spec, int input_idx) {
+  if (!arg_spec.leading_dim_is_upper_bound) {
+    return std::nullopt;
+  }
+  if (arg_spec.shape.empty()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "User input #", input_idx,
+        " has its leading dimension marked as an upper bound, but it is a "
+        "scalar: ",
+        arg_spec.DebugString()));
+  }
+  const bool is_concrete = absl::c_all_of(
+      arg_spec.shape,
+      [](const std::optional<int64_t>& dim) { return dim.has_value(); });
+  if (!is_concrete) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "User input #", input_idx,
+        " has its leading dimension marked as an upper bound, which requires "
+        "a concrete shape, but its shape is polymorphic: ",
+        arg_spec.DebugString()));
+  }
+  TF_ASSIGN_OR_RETURN(xla::ifrt::Shape static_shape,
+                      arg_spec.TryGetIfrtShape());
+  return static_shape;
 }
 
 absl::Status ValidateOutputArray(const xla::ifrt::Array& array_for_copy,
@@ -851,6 +973,10 @@ absl::StatusOr<ModelIoMetadata> ModelIoMetadata::CreateFromStableHlo(
     }
   }
 
+  TF_ASSIGN_OR_RETURN(
+      std::vector<std::optional<xla::ifrt::Shape>> user_input_static_shapes,
+      GetUserInputStaticShapes(stablehlo, num_weights, num_user_inputs));
+
   return ModelIoMetadata{
       .weight_specs = std::move(weight_specs),
       .output_specs = stablehlo.specs()[0].outputs,
@@ -859,7 +985,59 @@ absl::StatusOr<ModelIoMetadata> ModelIoMetadata::CreateFromStableHlo(
       // TODO: Set has_streaming based on AOT executable metadata
       // when AOT + streaming execution is formally supported.
       .has_streaming = false,
+      .user_input_static_shapes = std::move(user_input_static_shapes),
   };
+}
+
+absl::StatusOr<std::vector<std::optional<xla::ifrt::Shape>>>
+ModelIoMetadata::GetUserInputStaticShapes(const StableHlo& stablehlo,
+                                          int num_weights,
+                                          int num_user_inputs) {
+  // The static shapes in shape bucket 0. Every other bucket must have the same.
+  std::vector<std::optional<xla::ifrt::Shape>> static_shapes;
+  static_shapes.reserve(num_user_inputs);
+  for (int bucket = 0; bucket < stablehlo.specs().size(); ++bucket) {
+    const StableHlo::Spec& spec = stablehlo.specs()[bucket];
+    for (int i = 0; i < num_user_inputs; ++i) {
+      const int spec_input_idx = num_weights + i;
+      if (spec_input_idx >= spec.inputs.size()) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Shape bucket #%d has %d inputs, but user input #%d is its input "
+            "#%d",
+            bucket, spec.inputs.size(), i, spec_input_idx));
+      }
+      const ArgSpec& arg_spec = spec.inputs[spec_input_idx];
+      TF_ASSIGN_OR_RETURN(std::optional<xla::ifrt::Shape> static_shape,
+                          GetStaticShape(arg_spec, i));
+      if (bucket == 0) {
+        static_shapes.push_back(std::move(static_shape));
+        continue;
+      }
+      const bool is_upper_bound = static_shape.has_value();
+      if (is_upper_bound != static_shapes[i].has_value()) {
+        return absl::UnimplementedError(absl::StrCat(
+            "User input #", i,
+            " has its leading dimension marked as an upper bound in bucket #",
+            is_upper_bound ? bucket : 0, " but not in bucket #",
+            is_upper_bound ? 0 : bucket, ": ", arg_spec.DebugString()));
+      }
+      if (static_shape != static_shapes[i]) {
+        return absl::UnimplementedError(absl::StrCat(
+            "User input #", i,
+            " has its leading dimension marked as an upper bound, which "
+            "requires the same shape in every shape bucket, but bucket #0 has ",
+            *static_shapes[i], " and bucket #", bucket, " has ",
+            *static_shape));
+      }
+    }
+  }
+  if (absl::c_none_of(static_shapes,
+                      [](const std::optional<xla::ifrt::Shape>& static_shape) {
+                        return static_shape.has_value();
+                      })) {
+    static_shapes.clear();
+  }
+  return static_shapes;
 }
 
 StableHloRunnerBase::DataConverter::DataConverter(
@@ -881,12 +1059,14 @@ StableHloRunnerBase::DataConverter::ValidateAndResolveShardings(
     absl::Span<const HostBuffer> inputs,
     const CachedExecutableBundle& executable_bundle,
     absl::Span<const int> stablehlo_indices,
+    absl::Span<const std::optional<xla::ifrt::Shape>> static_shapes,
     absl::InlinedVector<xla::ifrt::ShardingRef, 16>& mixed_shardings_storage)
     const {
   if (stablehlo_indices.size() != inputs.size()) {
     return absl::InvalidArgumentError(
         "Mismatched inputs and stablehlo_indices size.");
   }
+  TF_RET_CHECK(static_shapes.size() == inputs.size());
 
   // Validate data types and shapes before passing to executor to prevent
   // buffer over-reads during memcpy.
@@ -902,7 +1082,14 @@ StableHloRunnerBase::DataConverter::ValidateAndResolveShardings(
           absl::StrCat("Input dtype mismatch. Expected: ", input_spec.dtype,
                        ", but got: ", inputs[i].dtype()));
     }
-    TF_RETURN_IF_ERROR(InputShapeEqual(input_spec.shape, inputs[i].shape()));
+    if (static_shapes[i].has_value()) {
+      // A short input: the executable takes `static_shapes[i]`, and the input
+      // holds its first rows.
+      TF_RET_CHECK(FitsStaticShape(inputs[i].shape(), *static_shapes[i]));
+      TF_RETURN_IF_ERROR(InputShapeEqual(input_spec.shape, *static_shapes[i]));
+    } else {
+      TF_RETURN_IF_ERROR(InputShapeEqual(input_spec.shape, inputs[i].shape()));
+    }
   }
 
   absl::Span<const xla::ifrt::ShardingRef> all_shardings;
@@ -958,6 +1145,62 @@ StableHloRunnerBase::DataConverter::ValidateAndResolveShardings(
   return absl::MakeConstSpan(mixed_shardings_storage);
 }
 
+absl::StatusOr<std::vector<std::optional<H2DTransferExecutor::StaticShape>>>
+StableHloRunnerBase::DataConverter::MakeExecutorStaticShapes(
+    absl::Span<const std::optional<xla::ifrt::Shape>> static_shapes,
+    absl::Span<const xla::ifrt::ShardingRef> shardings,
+    const CachedExecutableBundle& executable_bundle,
+    absl::Span<const int> stablehlo_indices) const {
+  std::vector<std::optional<H2DTransferExecutor::StaticShape>>
+      executor_static_shapes;
+  if (absl::c_none_of(static_shapes,
+                      [](const std::optional<xla::ifrt::Shape>& static_shape) {
+                        return static_shape.has_value();
+                      })) {
+    return executor_static_shapes;
+  }
+  if (h2d_transfer_executor_ == nullptr) {
+    return absl::FailedPreconditionError(
+        "An input has fewer rows than its static shape, but this runner has no "
+        "H2DTransferExecutor. The default IFRT transfer cannot allocate a "
+        "device buffer that is larger than the host buffer.");
+  }
+  // The rows of a short input become the first rows of its device buffer. That
+  // only works if the whole buffer is on one device.
+  for (int i = 0; i < static_shapes.size(); ++i) {
+    if (static_shapes[i].has_value() && !IsOnOneDevice(*shardings[i])) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Input at StableHLO index ", stablehlo_indices[i],
+          " has fewer rows than its static shape, but its sharding ",
+          *shardings[i],
+          " spans more than one device. Only single-device inputs may be "
+          "shorter than their static shape."));
+    }
+  }
+  if (!executable_bundle.parameter_layouts.ok()) {
+    const absl::Status& status = executable_bundle.parameter_layouts.status();
+    return absl::Status(
+        status.code(),
+        absl::StrCat("An input has fewer rows than its static shape, but the "
+                     "layout that the executable expects for it is not known: ",
+                     status.message()));
+  }
+  const std::vector<std::shared_ptr<const xla::PjRtLayout>>& parameter_layouts =
+      *executable_bundle.parameter_layouts;
+  executor_static_shapes.resize(static_shapes.size());
+  for (int i = 0; i < static_shapes.size(); ++i) {
+    if (!static_shapes[i].has_value()) {
+      continue;
+    }
+    TF_RET_CHECK(stablehlo_indices[i] < parameter_layouts.size());
+    executor_static_shapes[i] = H2DTransferExecutor::StaticShape{
+        .shape = *static_shapes[i],
+        .layout = parameter_layouts[stablehlo_indices[i]],
+    };
+  }
+  return executor_static_shapes;
+}
+
 absl::StatusOr<std::vector<xla::ifrt::ArrayRef>>
 StableHloRunnerBase::DataConverter::ExecuteDefaultTransfer(
     absl::Span<const HostBuffer> inputs,
@@ -985,7 +1228,8 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>>
 StableHloRunnerBase::DataConverter::ConvertInput(
     absl::Span<const HostBuffer> inputs,
     const CachedExecutableBundle& executable_bundle,
-    absl::Span<const int> stablehlo_indices) const {
+    absl::Span<const int> stablehlo_indices,
+    absl::Span<const std::optional<xla::ifrt::Shape>> static_shapes) const {
   tsl::profiler::TraceMe trace_me([&]() {
     return tsl::profiler::TraceMeEncode(h2d_transfer_executor_ != nullptr
                                             ? "ArenaTransferFromHostToDevice"
@@ -999,11 +1243,17 @@ StableHloRunnerBase::DataConverter::ConvertInput(
   TF_ASSIGN_OR_RETURN(
       absl::Span<const xla::ifrt::ShardingRef> shardings_span,
       ValidateAndResolveShardings(inputs, executable_bundle, stablehlo_indices,
-                                  mixed_shardings_storage));
+                                  static_shapes, mixed_shardings_storage));
+  TF_ASSIGN_OR_RETURN(
+      const std::vector<std::optional<H2DTransferExecutor::StaticShape>>
+          executor_static_shapes,
+      MakeExecutorStaticShapes(static_shapes, shardings_span, executable_bundle,
+                               stablehlo_indices));
 
   if (h2d_transfer_executor_ != nullptr) {
     arena_cell_->IncrementBy(1);
-    return h2d_transfer_executor_->ExecuteTransfer(inputs, shardings_span);
+    return h2d_transfer_executor_->ExecuteTransfer(inputs, shardings_span,
+                                                   executor_static_shapes);
   }
 
   default_cell_->IncrementBy(1);
@@ -1560,16 +1810,38 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
     inputs = host_converted_inputs;
   }
 
+  // Returns the static shape of user input `i` if it is an upper-bound input,
+  // and null otherwise. `user_input_static_shapes` is empty if the model has no
+  // upper-bound input, and has no entry for the request ID input that the
+  // caller of a streaming model may pass after the user inputs.
+  const auto static_shape_of = [&](int i) -> const xla::ifrt::Shape* {
+    const std::vector<std::optional<xla::ifrt::Shape>>& static_shapes =
+        model_io_metadata_.user_input_static_shapes;
+    return i < static_shapes.size() && static_shapes[i].has_value()
+               ? &*static_shapes[i]
+               : nullptr;
+  };
+
   std::vector<xla::ifrt::Shape> input_shapes;
   input_shapes.reserve(inputs.size() + 1);
   std::vector<xla::ifrt::DType> input_dtypes;
   input_dtypes.reserve(inputs.size() + 1);
 
   // Gather shapes before appending streaming IDs to match cache signature.
-  for (const auto& input : inputs) {
+  for (int i = 0; i < inputs.size(); ++i) {
+    const xla_serving::Value& input = inputs[i];
     if (input.IsType<HostBuffer>()) {
       const auto& host_buf = input.Get<HostBuffer>();
-      input_shapes.push_back(host_buf.shape());
+      if (const xla::ifrt::Shape* static_shape = static_shape_of(i);
+          static_shape != nullptr) {
+        // An upper-bound input runs on the executable of its static shape,
+        // however many rows the host buffer has.
+        TF_RETURN_IF_ERROR(ValidateUpperBoundInput(
+            i, host_buf.shape(), *static_shape, options.allow_short_inputs));
+        input_shapes.push_back(*static_shape);
+      } else {
+        input_shapes.push_back(host_buf.shape());
+      }
       input_dtypes.push_back(host_buf.dtype());
     } else {
       const auto& device_buf = input.Get<xla_serving::DeviceBuffer>();
@@ -1648,8 +1920,12 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
 
   std::vector<HostBuffer> host_buffers_to_convert;
   std::vector<int> host_buffers_stablehlo_indices;
+  // Parallel to `host_buffers_to_convert`: the shape of its executable
+  // parameter for a short input, and `std::nullopt` for any other.
+  std::vector<std::optional<xla::ifrt::Shape>> host_buffers_static_shapes;
   host_buffers_to_convert.reserve(used_input_indices.size());
   host_buffers_stablehlo_indices.reserve(used_input_indices.size());
+  host_buffers_static_shapes.reserve(used_input_indices.size());
 
   std::vector<std::optional<xla::ifrt::ArrayRef>> final_used_inputs(
       used_input_indices.size(), std::nullopt);
@@ -1722,6 +1998,26 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
       final_used_inputs[i] = std::move(input_array);
     } else if (original_input_value.IsType<HostBuffer>()) {
       auto& original_input = original_input_value.Get<HostBuffer>();
+      if (const xla::ifrt::Shape* static_shape =
+              static_shape_of(original_input_idx);
+          static_shape != nullptr && original_input.shape() != *static_shape) {
+        // A short input is transferred into a device buffer of the shape of
+        // its executable parameter, so the transfer gets that shape with it.
+        xla::ifrt::Shape target_shape =
+            executable_bundle->io_spec.inputs[idx_in_stablehlo_spec]
+                .GetIfrtShape();
+        TF_ASSIGN_OR_RETURN(
+            HostBuffer short_input,
+            PrepareShortInput(
+                std::move(original_input), original_input_idx, *static_shape,
+                target_shape,
+                executable_bundle->host_transpose_permutations.contains(
+                    idx_in_stablehlo_spec)));
+        host_buffers_to_convert.push_back(std::move(short_input));
+        host_buffers_stablehlo_indices.push_back(idx_in_stablehlo_spec);
+        host_buffers_static_shapes.push_back(std::move(target_shape));
+        continue;
+      }
       if (auto it = executable_bundle->host_transpose_permutations.find(
               idx_in_stablehlo_spec);
           it != executable_bundle->host_transpose_permutations.end()) {
@@ -1744,15 +2040,17 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
         host_buffers_to_convert.push_back(std::move(reshaped_buffer));
       }
       host_buffers_stablehlo_indices.push_back(idx_in_stablehlo_spec);
+      host_buffers_static_shapes.push_back(std::nullopt);
     }
   }
 
   std::vector<xla::ifrt::ArrayRef> converted_inputs;
   if (!host_buffers_to_convert.empty()) {
-    TF_ASSIGN_OR_RETURN(converted_inputs,
-                        data_converter->ConvertInput(
-                            host_buffers_to_convert, *executable_bundle,
-                            host_buffers_stablehlo_indices));
+    TF_ASSIGN_OR_RETURN(
+        converted_inputs,
+        data_converter->ConvertInput(
+            host_buffers_to_convert, *executable_bundle,
+            host_buffers_stablehlo_indices, host_buffers_static_shapes));
   }
 
   int host_buf_idx = 0;
