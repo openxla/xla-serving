@@ -215,6 +215,7 @@ cc_library(
         ":host_buffer",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/types:span",
+        "@xla//xla/pjrt:pjrt_layout",
         "@xla//xla/python/ifrt",
         "@xla//xla/tsl/platform:env",
     ],
@@ -1159,6 +1160,7 @@ cc_test(
     defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_TESTING_MACROS"],
     deps = [
         ":batched_h2d_transfer_executor",
+        ":h2d_transfer_executor",
         ":host_buffer",
         ":host_buffer_matcher",
         ":host_buffer_test_utils",
