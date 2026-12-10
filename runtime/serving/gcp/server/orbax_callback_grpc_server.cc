@@ -256,7 +256,7 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
   std::string orbax_platform = absl::GetFlag(FLAGS_orbax_grpc_server_platform);
   LOG(INFO) << "Creating Orbax Server for Orbax platform: " << orbax_platform;
   std::string pjrt_platform = orbax_platform;
-  if (orbax_platform == "cuda") {
+  if (orbax_platform == "cuda" || orbax_platform == "rocm") {
     pjrt_platform = "gpu";
   }
 
@@ -308,6 +308,12 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
       options.tpu_num_premapped_partitions_per_device;
   TF_ASSIGN_OR_RETURN(client,
                       GetIfrtClient(pjrt_platform, ifrt_client_options));
+  // `cuda` and `rocm` share the `gpu` PJRT platform, so only the client knows.
+  if (pjrt_platform == "gpu" && client->platform_name() != orbax_platform) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "--orbax_grpc_server_platform=", orbax_platform,
+        " but this binary was built for '", client->platform_name(), "'."));
+  }
   LOG(INFO) << "Orbax Server initialized for Orbax platform: " << orbax_platform
             << " (Device count: " << client->device_count() << ")";
 
@@ -365,6 +371,7 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
     create_options->ifrt_client = client;
     create_options->computation_thread_pool = computation_thread_pool.get();
     create_options->platform_name = orbax_platform;
+    create_options->target_topology_label = options.target_topology_label;
     if (host_allocator != nullptr) {
       create_options->allocator = host_allocator.get();
       create_options->use_allocator_for_d2h_dest =
