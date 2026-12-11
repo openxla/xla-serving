@@ -16,17 +16,17 @@
 #define XLA_SERVING_RUNTIME_SERVING_GCP_SERVER_ORBAX_CALLBACK_GRPC_SERVER_H_
 
 #include <cstddef>
-#if ENABLE_TF == 1
 #include <cstdint>
-#endif
 #include <memory>
 #include <string>
 #include <utility>
 
+#include "absl/base/thread_annotations.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
+#include "absl/synchronization/mutex.h"  // from @abseil-cpp
 #include "include/grpcpp/server_context.h"  // from @grpc
 #include "include/grpcpp/support/server_callback.h"  // from @grpc
 #include "protos/grpc/get_model_metadata.pb.h"  // from @xla_serving
@@ -85,11 +85,12 @@ class OrbaxCallbackGrpcServer final
   struct ModelEntry {
     std::string name;
     std::string path;
+    int64_t version = 0;
     std::unique_ptr<xla_serving::Interpreter> interpreter;
   };
 
-  OrbaxCallbackGrpcServer(OrbaxCallbackGrpcServer&& other) = default;
-  OrbaxCallbackGrpcServer& operator=(OrbaxCallbackGrpcServer&& other) = default;
+  OrbaxCallbackGrpcServer(OrbaxCallbackGrpcServer&& other) = delete;
+  OrbaxCallbackGrpcServer& operator=(OrbaxCallbackGrpcServer&& other) = delete;
 
   OrbaxCallbackGrpcServer(const OrbaxCallbackGrpcServer&) = delete;
   OrbaxCallbackGrpcServer& operator=(const OrbaxCallbackGrpcServer&) = delete;
@@ -100,7 +101,9 @@ class OrbaxCallbackGrpcServer final
       std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool,
       std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool,
       std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool,
-      std::unique_ptr<xla_serving::Allocator> host_allocator = nullptr);
+      std::unique_ptr<xla_serving::Allocator> host_allocator = nullptr,
+      OrbaxCallbackGrpcServerOptions options = OrbaxCallbackGrpcServerOptions(),
+      std::string orbax_platform = "", std::string pjrt_platform = "");
 
   // Backward-compatible constructor for a single model.
   OrbaxCallbackGrpcServer(
@@ -125,6 +128,18 @@ class OrbaxCallbackGrpcServer final
       const OrbaxCallbackGrpcServerOptions& options =
           OrbaxCallbackGrpcServerOptions());
 
+  // Atomically reloads models to match `config`.
+  //
+  // Models whose (name, base_path) are unchanged are reused without reloading.
+  // Added and updated models are loaded and (if `warmup_server` is enabled)
+  // warmed up before swapping the active model map. If any synchronous load
+  // or warmup step fails, the existing models remain unchanged. When
+  // `warmup_server` is false, checkpoint weights continue loading
+  // asynchronously on `checkpoint_loader_thread_pool_` (matching `Create`), so
+  // a deferred weight-loading error surfaces on the first `Predict` request.
+  absl::Status ReloadConfig(const ModelServerConfig& config)
+      ABSL_LOCKS_EXCLUDED(reload_mutex_, models_mutex_);
+
   // Handles the GetModelMetadata RPC.
   grpc::ServerUnaryReactor* GetModelMetadata(
       grpc::CallbackServerContext* context,
@@ -138,6 +153,8 @@ class OrbaxCallbackGrpcServer final
       xla_serving::serving::PredictResponse* response) override;
 
  private:
+  using ModelMap =
+      absl::flat_hash_map<std::string, std::shared_ptr<ModelEntry>>;
   static constexpr int kThreadPoolNumThreads = 16;
 
   // `client_` must be declared before the thread pools so that it is destroyed
@@ -156,7 +173,29 @@ class OrbaxCallbackGrpcServer final
   std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool_;
   std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool_;
   std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool_;
-  absl::flat_hash_map<std::string, std::shared_ptr<ModelEntry>> models_;
+  OrbaxCallbackGrpcServerOptions options_;
+  std::string orbax_platform_;
+  std::string pjrt_platform_;
+  absl::Mutex reload_mutex_;
+  int64_t next_model_version_ ABSL_GUARDED_BY(reload_mutex_) = 1;
+  mutable absl::Mutex models_mutex_;
+  // Declared immediately before `models_` so `~OrbaxCallbackGrpcServer`
+  // destroys `models_` first, then drains all deferred `ModelEntry` deletions
+  // before tearing down the worker pools, `host_allocator_`, and `client_`.
+  std::unique_ptr<tsl::thread::ThreadPool> model_cleanup_thread_pool_;
+  ModelMap models_ ABSL_GUARDED_BY(models_mutex_);
+
+  std::shared_ptr<ModelEntry> MakeModelEntry(
+      std::unique_ptr<ModelEntry> entry);
+
+  std::shared_ptr<ModelEntry> WrapModelEntryForCleanup(
+      std::shared_ptr<ModelEntry> entry);
+
+  absl::Status ReloadConfigInternal(const ModelServerConfig& config)
+      ABSL_LOCKS_EXCLUDED(reload_mutex_, models_mutex_);
+
+  absl::StatusOr<std::shared_ptr<ModelEntry>> LoadModel(
+      const ModelConfig& model_config, int64_t model_version);
 
   absl::Status Warmup(const ModelEntry& model_entry,
                       bool warmup_all_batch_sizes = false);
