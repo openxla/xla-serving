@@ -54,6 +54,7 @@ cc_shared_library(
     visibility = ["//visibility:public"],
     deps = [
         "//data/kernels:numerical_transforms",
+        "//data/kernels/bucket_pad:bucket_pad_transform",
         "//data/kernels/cpu_embedding:cpu_embedding_cc_proto",
         "//data/kernels/cpu_embedding:cpu_embedding_lookup_transform",
         "//data/kernels/cpu_embedding:cpu_embedding_resource",

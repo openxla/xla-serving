@@ -20,8 +20,10 @@
 #include <string>
 #include <vector>
 
+#include "absl/base/call_once.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
+#include "absl/strings/string_view.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
 #include "data/kernels/bucket_pad/bucket_pad_transform.pb.h"  // from @xla_serving
 #include "data/processor/cc/api/transform_context.h"  // from @xla_serving
@@ -30,6 +32,8 @@
 #include "data/processor/cc/utils/default_value.pb.h"  // from @xla_serving
 #include "data/processor/proto/transform_config.pb.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
+#include "xla/tsl/lib/monitoring/counter.h"  // from @xla
+#include "xla/tsl/lib/monitoring/sampler.h"  // from @xla
 
 namespace xla_serving::data::composite::transforms {
 
@@ -39,7 +43,7 @@ class BucketPadTransform : public TransformBase {
  public:
   static absl::StatusOr<std::unique_ptr<BucketPadTransform>> Create(
       std::vector<int64_t> target_dimensions, int32_t axis = -1,
-      utils::DefaultValue pad_value = {});
+      utils::DefaultValue pad_value = {}, std::string metric_name = "");
 
   static absl::StatusOr<std::unique_ptr<BucketPadTransform>> CreateFromProto(
       const BucketPadArgs& args);
@@ -70,16 +74,33 @@ class BucketPadTransform : public TransformBase {
   }
   int32_t axis() const { return axis_; }
   const utils::DefaultValue& pad_value() const { return pad_value_; }
+  absl::string_view metric_name() const { return metric_name_; }
 
  private:
+  struct MetricCells {
+    tsl::monitoring::SamplerCell* pre_pad_dim = nullptr;
+    tsl::monitoring::CounterCell* overflow_error = nullptr;
+    std::vector<tsl::monitoring::CounterCell*> selected_bucket;
+    std::vector<tsl::monitoring::CounterCell*> padding_overhead;
+  };
+
   BucketPadTransform(std::vector<int64_t> target_dimensions, int32_t axis,
-                     utils::DefaultValue pad_value);
+                     utils::DefaultValue pad_value,
+                     std::string metric_name = "");
+
+  const MetricCells& GetMetricCells() const;
 
   std::vector<int64_t> target_dimensions_;
   int32_t axis_;
   utils::DefaultValue pad_value_;
+  std::string metric_name_;
   std::vector<api::TypeInfo> input_types_;
   std::vector<api::TypeInfo> output_types_;
+  // Lazily initialized on first execution when `metric_name_` is non-empty so
+  // export-only transforms do not register unused cells and hot-path calls
+  // avoid repeated map lookups and string formatting.
+  mutable absl::once_flag metric_cells_once_;
+  mutable MetricCells metric_cells_;
 };
 
 }  // namespace xla_serving::data::composite::transforms
