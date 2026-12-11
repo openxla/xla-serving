@@ -3,7 +3,7 @@ load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@xla_serving//data/processor/python:build_defs.bzl", "transform_pybind_library")
 
-package(default_visibility = ["@xla_serving//:__subpackages__"])
+package(default_visibility = ["@xla_serving//data:xla_serving_data_internal"])
 
 filegroup(
     name = "numerical_transforms_srcs",
@@ -11,6 +11,117 @@ filegroup(
         "numerical_transforms.cc",
         "@xla_serving//data/kernels/bitwise:bitwise_ops_srcs",
         "@xla_serving//data/kernels/math:math_ops_srcs",
+    ],
+)
+
+cc_library(
+    name = "api",
+    hdrs = ["api.h"],
+    defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_MACROS"],
+    deps = [
+        "@xla_serving//data/processor/cc/api:shape",
+        "@xla_serving//data/processor/cc/api:transform_context",
+        "@xla_serving//data/processor/cc/api:type_info",
+        "@xla_serving//data/processor/cc/api:value",
+    ],
+)
+
+cc_library(
+    name = "host_buffer_transform",
+    srcs = ["host_buffer_transform.cc"],
+    hdrs = ["host_buffer_transform.h"],
+    defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_MACROS"],
+    deps = [
+        ":api",
+        "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/container:inlined_vector",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_macros",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+        "@xla//xla/python/ifrt",
+        "@xla_serving//data/processor/cc/core:transform",
+        "@xla_serving//runtime/core:default_allocator",
+        "@xla_serving//runtime/core:host_buffer",
+    ],
+)
+
+cc_test(
+    name = "host_buffer_transform_test",
+    size = "small",
+    srcs = ["host_buffer_transform_test.cc"],
+    defines = [
+        "ABSL_DEFINE_UNQUALIFIED_STATUS_MACROS",
+        "ABSL_DEFINE_UNQUALIFIED_STATUS_TESTING_MACROS",
+    ],
+    deps = [
+        ":api",
+        ":host_buffer_transform",
+        ":test_utils",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_macros",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest_main",
+        "@xla//xla/python/ifrt",
+        "@xla_serving//data/processor/cc/api:registry",
+        "@xla_serving//data/processor/cc/core:transform",
+        "@xla_serving//data/processor/proto:transform_config_cc_proto",
+        "@xla_serving//data/test_utils:shape",
+        "@xla_serving//data/test_utils:status_macros",
+        "@xla_serving//runtime/core:host_buffer",
+        "@xla_serving//runtime/core:host_buffer_matcher",
+    ],
+)
+
+cc_library(
+    name = "fixed_host_buffer_transform",
+    hdrs = ["fixed_host_buffer_transform.h"],
+    defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_MACROS"],
+    deps = [
+        ":api",
+        ":host_buffer_transform",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/types:span",
+        "@xla//xla/python/ifrt",
+        "@xla_serving//runtime/core:host_buffer",
+    ],
+)
+
+cc_test(
+    name = "fixed_host_buffer_transform_test",
+    size = "small",
+    srcs = ["fixed_host_buffer_transform_test.cc"],
+    defines = [
+        "ABSL_DEFINE_UNQUALIFIED_STATUS_MACROS",
+        "ABSL_DEFINE_UNQUALIFIED_STATUS_TESTING_MACROS",
+    ],
+    deps = [
+        ":api",
+        ":fixed_host_buffer_transform",
+        ":host_buffer_transform",
+        ":test_utils",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:status_macros",
+        "@abseil-cpp//absl/status:status_matchers",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@googletest//:gtest_main",
+        "@xla//xla/python/ifrt",
+        "@xla_serving//data/processor/cc/api:registry",
+        "@xla_serving//data/processor/cc/core:transform",
+        "@xla_serving//data/processor/proto:transform_config_cc_proto",
+        "@xla_serving//data/test_utils:shape",
+        "@xla_serving//data/test_utils:status_macros",
+        "@xla_serving//runtime/core:host_buffer",
+        "@xla_serving//runtime/core:host_buffer_matcher",
     ],
 )
 
