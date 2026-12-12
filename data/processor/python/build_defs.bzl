@@ -11,7 +11,7 @@ def transform_pybind_library(name, srcs = [], hdrs = [], deps = [], use_pytype =
       srcs: List of C++ source files containing the ND_REGISTER_TRANSFORM macros.
       hdrs: List of header files containing the Transform subclasses.
       deps: List of dependencies.
-      use_pytype: Whether to use pytype_pybind_extension (and generate a .pyi python stub file).
+      use_pytype: Whether to generate a .pyi python stub file and attach it to pybind_extension.
       generate_wrappers: Whether to auto-generate a `_module.py` providing Transform python wrappers and op functions.
       **kwargs: Additional keyword arguments passed to pybind_extension and genrule.
     """
