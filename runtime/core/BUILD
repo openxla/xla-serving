@@ -1175,7 +1175,7 @@ cc_test(
         "@xla//xla/hlo/ir:hlo",
         "@xla//xla/python/ifrt",
         "@xla//xla/python/ifrt:test_util",
-        "@xla//xla/python/pjrt_ifrt:tfrt_cpu_client_test_lib",  # buildcleaner: keep
+        "@xla//xla/python/pjrt_ifrt:pjrt_cpu_client_test_lib",  # buildcleaner: keep
         "@xla//xla/python/pjrt_ifrt:xla_ifrt",
         "@xla//xla/tsl/platform:env",
         "@xla//xla/tsl/platform:statusor",
@@ -1264,6 +1264,6 @@ cc_test(
     defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_TESTING_MACROS"],
     deps = [
         ":arena_h2d_transfer_executor_test_lib",
-        "@xla//xla/python/pjrt_ifrt:tfrt_cpu_client_test_lib",  # buildcleaner: keep
+        "@xla//xla/python/pjrt_ifrt:pjrt_cpu_client_test_lib",  # buildcleaner: keep
     ],
 )
