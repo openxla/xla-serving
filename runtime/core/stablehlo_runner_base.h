@@ -72,9 +72,26 @@ struct ModelIoMetadata {
   int64_t num_user_inputs = 0;
   int64_t num_outputs = 0;
   bool has_streaming = false;
+  // Static shapes of the upper-bound user inputs. An input whose leading
+  // dimension is marked as an upper bound
+  // (`ArgSpec::leading_dim_is_upper_bound`) is compiled with its static shape,
+  // and a caller may pass it with fewer rows; see
+  // `StableHloRunnerBase::Execute()`. Either empty, or one entry per user
+  // input, where `std::nullopt` means that the input is not an upper-bound
+  // input.
+  std::vector<std::optional<xla::ifrt::Shape>> user_input_static_shapes;
 
   static absl::StatusOr<ModelIoMetadata> CreateFromStableHlo(
       const StableHlo& stablehlo, int num_weights);
+
+  // Returns `user_input_static_shapes` for `stablehlo`. The user inputs are
+  // the `num_user_inputs` inputs that follow the first `num_weights` inputs of
+  // each shape bucket. An upper-bound input must have a concrete shape with a
+  // leading dimension, and the same shape in every shape bucket. Returns an
+  // empty vector if there is no upper-bound input.
+  static absl::StatusOr<std::vector<std::optional<xla::ifrt::Shape>>>
+  GetUserInputStaticShapes(const StableHlo& stablehlo, int num_weights,
+                           int num_user_inputs);
 };
 
 struct StableHloRunnerOptions {
@@ -197,6 +214,16 @@ class StableHloRunnerBase {
     // `output_arrays` if it has one, and is allocated by the runner
     // otherwise. Either way, that memory is released after the copy.
     std::vector<std::optional<HostBuffer>> output_host_buffers;
+
+    // Whether a `HostBuffer` for an upper-bound input may be short: have fewer
+    // rows than the static shape of the input
+    // (`ModelIoMetadata::user_input_static_shapes`). The rows that a short
+    // input lacks are never written on the device. What the model computes
+    // from them is undefined and can derive from the inputs of earlier
+    // requests. Set this only if the caller discards those results, as a
+    // batching kernel does with the output rows of its padding. If false,
+    // `Execute` rejects a short input.
+    bool allow_short_inputs = false;
   };
 
   // Executes the computation.
@@ -207,6 +234,17 @@ class StableHloRunnerBase {
   // Output placement is resolved via the 3-tier precedence hierarchy above:
   // `Placement::kHost` returns a `xla_serving::HostBuffer`, while `Placement::kDevice`
   // returns a `xla_serving::DeviceBuffer` (retained on accelerator device memory).
+  //
+  // A `HostBuffer` for an upper-bound input
+  // (`ModelIoMetadata::user_input_static_shapes`) runs on the executable of
+  // the static shape of the input. It must fit that shape: the same rank, at
+  // most as many rows, and the same other dimensions. It may have fewer rows
+  // only with `ExecuteOptions::allow_short_inputs`. Then only its rows are
+  // transferred to the device (dynamic DMA), and the outputs have the shapes
+  // that a full input gives them. Such a short input needs an
+  // `H2DTransferExecutor`, a sharding on a single device, and an executable
+  // that reports its parameter layouts. The optimized module must take the
+  // input as it is or flattened to rank 1, without a host transpose.
   absl::StatusOr<std::vector<xla_serving::Value>> Execute(
       absl::Span<const xla_serving::Value> inputs, ExecuteOptions options,
       const RunContext& run_context);
@@ -268,6 +306,16 @@ class StableHloRunnerBase {
     // `num_input_aliased_output` is 0.
     std::vector<std::shared_ptr<const xla::PjRtLayout>>
         input_aliased_output_arg_layouts;
+
+    // Layouts of the parameters of the executable, one per entry of
+    // `io_spec.inputs`. A short input (`ExecuteOptions::allow_short_inputs`)
+    // is transferred in the layout of its parameter, which need not be the
+    // default layout for its shape. `StableHloRunner` sets this when it
+    // creates an executable for a model with an upper-bound input. It is an
+    // error otherwise, or if the executable does not report its layouts.
+    absl::StatusOr<std::vector<std::shared_ptr<const xla::PjRtLayout>>>
+        parameter_layouts = absl::FailedPreconditionError(
+            "The parameter layouts of the executable were not read.");
 
     xla::ifrt::LoadedExecutableRef ifrt_executable;
     // The canonical program fingerprint of the `ifrt_executable` and the
@@ -396,10 +444,17 @@ class StableHloRunnerBase {
     // - `inputs` are the inputs from the user excluding weights.
     // - `executable_bundle` is the executable bundle for this execution.
     // - `input_offset` is the offset of the inputs in the StableHloIOSpec.
+    // - `static_shapes` has one entry per input: the shape of its executable
+    //   parameter for a short input (`ExecuteOptions::allow_short_inputs`),
+    //   and `std::nullopt` for any other. A short input is transferred with
+    //   that shape and the layout of the parameter
+    //   (`CachedExecutableBundle::parameter_layouts`); see
+    //   `H2DTransferExecutor::ExecuteTransfer()`.
     absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ConvertInput(
         absl::Span<const HostBuffer> inputs,
         const CachedExecutableBundle& executable_bundle,
-        absl::Span<const int> stablehlo_indices) const;
+        absl::Span<const int> stablehlo_indices,
+        absl::Span<const std::optional<xla::ifrt::Shape>> static_shapes) const;
 
     // Converts the outputs from `xla::ifrt::Array` to `xla_serving::Value` according
     // to `placements`. `output_host_buffers` is either empty or one entry per
@@ -420,11 +475,25 @@ class StableHloRunnerBase {
     // references without heap allocation, returning an O(1) pointer subspan
     // when possible.
     absl::StatusOr<absl::Span<const xla::ifrt::ShardingRef>>
-    ValidateAndResolveShardings(absl::Span<const HostBuffer> inputs,
-                                const CachedExecutableBundle& executable_bundle,
-                                absl::Span<const int> stablehlo_indices,
-                                absl::InlinedVector<xla::ifrt::ShardingRef, 16>&
-                                    mixed_shardings_storage) const;
+    ValidateAndResolveShardings(
+        absl::Span<const HostBuffer> inputs,
+        const CachedExecutableBundle& executable_bundle,
+        absl::Span<const int> stablehlo_indices,
+        absl::Span<const std::optional<xla::ifrt::Shape>> static_shapes,
+        absl::InlinedVector<xla::ifrt::ShardingRef, 16>&
+            mixed_shardings_storage) const;
+
+    // Returns the `static_shapes` argument of
+    // `H2DTransferExecutor::ExecuteTransfer()` for inputs with `static_shapes`
+    // (see `ConvertInput`) and resolved `shardings`. It is empty if no input
+    // is short. A short input needs an `H2DTransferExecutor`, a sharding on a
+    // single device, and the layout of its parameter in `executable_bundle`.
+    absl::StatusOr<std::vector<std::optional<H2DTransferExecutor::StaticShape>>>
+    MakeExecutorStaticShapes(
+        absl::Span<const std::optional<xla::ifrt::Shape>> static_shapes,
+        absl::Span<const xla::ifrt::ShardingRef> shardings,
+        const CachedExecutableBundle& executable_bundle,
+        absl::Span<const int> stablehlo_indices) const;
 
     // Performs standard host-to-device transfers for inputs using the default
     // IFRT MakeArrayFromHostBuffer path.

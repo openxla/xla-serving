@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,7 +37,9 @@
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/cord.h"  // from @abseil-cpp
 #include "absl/strings/str_cat.h"  // from @abseil-cpp
+#include "absl/strings/str_join.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
+#include "absl/strings/substitute.h"  // from @abseil-cpp
 #include "absl/synchronization/mutex.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
 #include "llvm/include/llvm/ADT/ArrayRef.h"  // from @llvm-project
@@ -61,6 +64,7 @@
 #include "runtime/core/sharding_utils.h"  // from @xla_serving
 #include "runtime/core/stablehlo.h"  // from @xla_serving
 #include "runtime/core/stablehlo_optimizer.h"  // from @xla_serving
+#include "runtime/core/stablehlo_runner_base.h"  // from @xla_serving
 #include "runtime/core/stablehlo_utils.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "runtime/interpreter/context.h"  // from @xla_serving
@@ -69,6 +73,7 @@
 #include "xla/debug_options_flags.h"  // from @xla
 #include "xla/hlo/ir/hlo_sharding.h"  // from @xla
 #include "xla/hlo/ir/tile_assignment.h"  // from @xla
+#include "xla/pjrt/pjrt_layout.h"  // from @xla
 #include "xla/pjrt/proto/compile_options.pb.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
 #include "xla/python/ifrt/device.h"  // from @xla
@@ -87,6 +92,7 @@
 #include "xla/tsl/framework/test_util/mock_serving_device_selector.h"  // from @xla
 #include "xla/tsl/lib/monitoring/cell_reader.h"  // from @xla
 #include "xla/tsl/platform/env.h"  // from @xla
+#include "xla/tsl/platform/errors.h"  // from @xla
 #include "xla/tsl/platform/statusor.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
 #include "xla/xla_data.pb.h"  // from @xla
@@ -104,7 +110,9 @@ class MockH2DTransferExecutor : public H2DTransferExecutor {
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const xla_serving::HostBuffer> inputs,
-      absl::Span<const xla::ifrt::ShardingRef> input_shardings) const override {
+      absl::Span<const xla::ifrt::ShardingRef> input_shardings,
+      absl::Span<const std::optional<StaticShape>> static_shapes)
+      const override {
     std::vector<xla::ifrt::ArrayRef> result;
     for (int i = 0; i < inputs.size(); ++i) {
       TF_ASSIGN_OR_RETURN(auto array_result,
@@ -142,7 +150,9 @@ class MockErrorH2DTransferExecutor : public H2DTransferExecutor {
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const xla_serving::HostBuffer> inputs,
-      absl::Span<const xla::ifrt::ShardingRef> input_shardings) const override {
+      absl::Span<const xla::ifrt::ShardingRef> input_shardings,
+      absl::Span<const std::optional<StaticShape>> static_shapes)
+      const override {
     return absl::InternalError("Simulated Arena Transfer Failure");
   }
 };
@@ -156,6 +166,88 @@ class MockErrorH2DTransferExecutorFactory : public H2DTransferExecutorFactory {
     return std::make_unique<MockErrorH2DTransferExecutor>(
         std::move(client), std::move(device_list), thread_pool);
   }
+};
+
+// The shape of an input passed to `H2DTransferExecutor::ExecuteTransfer`, and
+// the static shape and layout passed with it, if any.
+struct RecordedTransfer {
+  xla::ifrt::Shape shape;
+  std::optional<xla::ifrt::Shape> static_shape;
+  std::shared_ptr<const xla::PjRtLayout> static_layout;
+};
+
+// An executor that accepts inputs with a static shape and records what it is
+// asked to transfer. It pads such an input with zeros on the host and transfers
+// the padded buffer, so the array has the static shape. A real executor
+// allocates the static shape on the device and transfers only the rows it is
+// given.
+class MockPaddingH2DTransferExecutor : public H2DTransferExecutor {
+ public:
+  MockPaddingH2DTransferExecutor(
+      xla::ifrt::Client* client, xla::ifrt::DeviceListRef device_list,
+      tsl::thread::ThreadPool* thread_pool,
+      std::shared_ptr<std::vector<RecordedTransfer>> recorded_transfers)
+      : client_(client),
+        device_list_(std::move(device_list)),
+        thread_pool_(thread_pool),
+        recorded_transfers_(std::move(recorded_transfers)) {}
+
+  absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
+      absl::Span<const xla_serving::HostBuffer> inputs,
+      absl::Span<const xla::ifrt::ShardingRef> input_shardings,
+      absl::Span<const std::optional<StaticShape>> static_shapes)
+      const override {
+    std::vector<xla::ifrt::ArrayRef> result;
+    for (int i = 0; i < inputs.size(); ++i) {
+      std::optional<xla::ifrt::Shape> static_shape;
+      std::shared_ptr<const xla::PjRtLayout> static_layout;
+      if (!static_shapes.empty() && static_shapes[i].has_value()) {
+        static_shape = static_shapes[i]->shape;
+        static_layout = static_shapes[i]->layout;
+      }
+      recorded_transfers_->push_back({.shape = inputs[i].shape(),
+                                      .static_shape = static_shape,
+                                      .static_layout = static_layout});
+      HostBuffer to_transfer = inputs[i];
+      if (static_shape.has_value()) {
+        HostBuffer padded(inputs[i].dtype(), *static_shape);
+        std::memset(padded.base(), 0, padded.total_storage_bytes());
+        std::memcpy(padded.base(), inputs[i].raw_data().data(),
+                    inputs[i].raw_data().size());
+        to_transfer = std::move(padded);
+      }
+      TF_ASSIGN_OR_RETURN(auto array_result,
+                          sharding_internal::MakeArrayFromHostBuffer(
+                              *client_, to_transfer, device_list_,
+                              input_shardings[i], *thread_pool_));
+      result.push_back(std::move(array_result));
+    }
+    return result;
+  }
+
+ private:
+  xla::ifrt::Client* client_;
+  xla::ifrt::DeviceListRef device_list_;
+  tsl::thread::ThreadPool* thread_pool_;
+  std::shared_ptr<std::vector<RecordedTransfer>> recorded_transfers_;
+};
+
+class MockPaddingH2DTransferExecutorFactory
+    : public H2DTransferExecutorFactory {
+ public:
+  explicit MockPaddingH2DTransferExecutorFactory(
+      std::shared_ptr<std::vector<RecordedTransfer>> recorded_transfers)
+      : recorded_transfers_(std::move(recorded_transfers)) {}
+
+  absl::StatusOr<std::unique_ptr<H2DTransferExecutor>> Create(
+      xla::ifrt::Client* client, xla::ifrt::DeviceListRef device_list,
+      tsl::thread::ThreadPool* thread_pool) override {
+    return std::make_unique<MockPaddingH2DTransferExecutor>(
+        client, std::move(device_list), thread_pool, recorded_transfers_);
+  }
+
+ private:
+  std::shared_ptr<std::vector<RecordedTransfer>> recorded_transfers_;
 };
 
 class MockStablehloOptimizer : public StablehloOptimizer {
@@ -284,6 +376,35 @@ class StableHloRunnerTestPeer {
     }
     return program_fingerprints[0];
   }
+
+  // Returns the executable of `runner`. Fails unless exactly one is cached.
+  static absl::StatusOr<xla::ifrt::LoadedExecutableRef> GetIfrtExecutable(
+      const StableHloRunner& runner) {
+    TF_ASSIGN_OR_RETURN(auto bundle, GetOnlyExecutableBundle(runner));
+    return bundle->ifrt_executable;
+  }
+
+  // Makes `runner` behave as if its executable had failed to report its
+  // parameter layouts with `status`. Fails unless exactly one executable is
+  // cached.
+  static absl::Status SetParameterLayoutsError(StableHloRunner* runner,
+                                               absl::Status status) {
+    TF_ASSIGN_OR_RETURN(auto bundle, GetOnlyExecutableBundle(*runner));
+    bundle->parameter_layouts = std::move(status);
+    return absl::OkStatus();
+  }
+
+ private:
+  static absl::StatusOr<StableHloRunner::SharedCachedExecutableBundle>
+  GetOnlyExecutableBundle(const StableHloRunner& runner) {
+    absl::MutexLock lock(runner.mutex_);
+    if (runner.executable_bundles_.size() != 1) {
+      return absl::InternalError(
+          absl::StrCat("Expected 1 executable, but got ",
+                       runner.executable_bundles_.size()));
+    }
+    return runner.executable_bundles_.begin()->second.Await();
+  }
 };
 
 namespace {
@@ -334,10 +455,16 @@ std::shared_ptr<StableHlo> CreateMockStableHloTestHelper(
       StableHlo::Create(std::move(specs)).value().release());
 }
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::_;
+using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::FieldsAre;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
+using ::testing::IsNull;
+using ::testing::Matcher;
 using ::testing::Optional;
 using ::testing::Return;
 using ::testing::TestWithParam;
@@ -1458,6 +1585,564 @@ TEST(StableHloRunnerTest, ArenaTransferFailure) {
   EXPECT_THAT(runner->Execute(value_inputs, RunContext{}),
               StatusIs(absl::StatusCode::kInternal,
                        HasSubstr("Simulated Arena Transfer Failure")));
+}
+
+// Matches the `RecordedTransfer` of a short input of `shape`, which the
+// executor gets with `static_shape`.
+Matcher<const RecordedTransfer&> ShortTransfer(
+    const xla::ifrt::Shape& shape, const xla::ifrt::Shape& static_shape) {
+  return FieldsAre(shape, Optional(static_shape), _);
+}
+
+// Matches the `RecordedTransfer` of an input of `shape`, which the executor
+// gets without a static shape.
+Matcher<const RecordedTransfer&> FullTransfer(const xla::ifrt::Shape& shape) {
+  return FieldsAre(shape, Eq(std::nullopt), IsNull());
+}
+
+// Tests of an upper-bound input: an input whose leading dimension the model
+// signature marks as an upper bound (`ArgSpec::leading_dim_is_upper_bound`).
+// Its static shape is the shape that it is compiled with. A short input is a
+// host buffer for it with fewer rows than the static shape, and a full input
+// is one with the static shape.
+class StableHloRunnerUpperBoundInputTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    TF_ASSERT_OK_AND_ASSIGN(ifrt_client_, xla::ifrt::test_util::GetClient());
+    thread_pool_ = std::make_unique<tsl::thread::ThreadPool>(
+        tsl::Env::Default(), tsl::ThreadOptions(), "IfrtWorkerThreadPool", 16);
+  }
+
+  // Returns the spec of `simple.mlir`: `dot(arg0: f32[2,2], arg1: f32[2,8])`,
+  // which returns the product and the product minus one. arg0 is an
+  // upper-bound input.
+  static absl::StatusOr<StableHlo::Spec> SimpleModelSpec() {
+    const std::string file_path =
+        tsl::GetDataDependencyFilepath(kSimpleModelPath);
+    std::string hlo_str;
+    TF_RETURN_IF_ERROR(
+        tsl::ReadFileToString(tsl::Env::Default(), file_path, &hlo_str));
+    StableHlo::Spec spec = {
+        .inputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                    .shape = ArgShape({2, 2}),
+                    .sharding = xla::HloSharding::Replicate(),
+                    .leading_dim_is_upper_bound = true},
+                   {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                    .shape = ArgShape({2, 8}),
+                    .sharding = xla::HloSharding::Replicate()}},
+        .outputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                     .shape = ArgShape({2, 8}),
+                     .sharding = xla::HloSharding::Replicate()},
+                    {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                     .shape = ArgShape({2, 8}),
+                     .sharding = xla::HloSharding::Replicate()}},
+        .mlir_module_kept_var_idx = {0, 1},
+    };
+    spec.mlir_module = hlo_str;
+    return spec;
+  }
+
+  // Returns the spec of a module with one input: an upper-bound f32 input of
+  // `input_shape`, which the module returns reshaped to `optimized_shape`.
+  // `FlattenInputsTestOptimizer` drops the reshape, so that the optimized
+  // module takes the input in `optimized_shape`.
+  static StableHlo::Spec ReshapeModelSpec(
+      std::vector<int64_t> input_shape, std::vector<int64_t> optimized_shape) {
+    const std::string input_type =
+        absl::StrCat("tensor<", absl::StrJoin(input_shape, "x"), "xf32>");
+    const std::string optimized_type =
+        absl::StrCat("tensor<", absl::StrJoin(optimized_shape, "x"), "xf32>");
+    return {
+        .inputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                    .shape = ArgShape(input_shape.begin(), input_shape.end()),
+                    .sharding = xla::HloSharding::Replicate(),
+                    .leading_dim_is_upper_bound = true}},
+        .outputs = {
+            {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+             .shape = ArgShape(optimized_shape.begin(), optimized_shape.end()),
+             .sharding = xla::HloSharding::Replicate()}},
+        .mlir_module = absl::Substitute(
+            R"mlir(
+              module @main {
+                func.func @main(%arg0: $0) -> $1 {
+                  %0 = stablehlo.reshape %arg0 : ($0) -> $1
+                  return %0 : $1
+                }
+              }
+            )mlir",
+            input_type, optimized_type),
+        .mlir_module_kept_var_idx = {0},
+    };
+  }
+
+  // Returns a factory of `MockPaddingH2DTransferExecutor`s that record their
+  // transfers in `recorded_transfers_`.
+  std::unique_ptr<H2DTransferExecutorFactory> MockPaddingFactory() {
+    return std::make_unique<MockPaddingH2DTransferExecutorFactory>(
+        recorded_transfers_);
+  }
+
+  // Creates a runner for `spec`, on device 0 unless `assigned_devices` is set.
+  // The runner has no H2D transfer executor if `h2d_factory` is null.
+  absl::StatusOr<std::unique_ptr<StableHloRunner>> CreateRunner(
+      StableHlo::Spec spec,
+      std::unique_ptr<H2DTransferExecutorFactory> h2d_factory,
+      StablehloOptimizer* optimizer = nullptr,
+      std::shared_ptr<const AssignedDevices> assigned_devices = nullptr) {
+    TF_ASSIGN_OR_RETURN(std::unique_ptr<StableHlo> stablehlo,
+                        StableHlo::Create({std::move(spec)}));
+    if (assigned_devices == nullptr) {
+      assigned_devices =
+          std::make_shared<const AssignedDevices>(AssignedDevices{
+              .device_assignment = std::vector<int>{/*device0*/ 0, 0, 0, 0},
+              .num_replicas = 1,
+              .num_cores_per_replica = 1});
+    }
+    return StableHloRunner::Create(
+        std::move(stablehlo), GetCompileOptions(assigned_devices), ifrt_client_,
+        /*persistent_compilation_cache=*/nullptr,
+        &ifrt_loaded_variable_registry_, {},
+        /*compilation_environment_proto=*/nullptr, thread_pool_.get(),
+        optimizer, assigned_devices,
+        /*serving_core_selector=*/nullptr, std::move(h2d_factory));
+  }
+
+  // Creates a runner for `SimpleModelSpec()` on device 0, with a
+  // `MockPaddingFactory()`.
+  absl::StatusOr<std::unique_ptr<StableHloRunner>> CreateSimpleRunner() {
+    TF_ASSIGN_OR_RETURN(StableHlo::Spec spec, SimpleModelSpec());
+    return CreateRunner(std::move(spec), MockPaddingFactory());
+  }
+
+  // Inputs of `simple.mlir`. `ShortArg0()` is the first row of `Arg0()`.
+  static HostBuffer Arg0() {
+    return AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0}, xla::ifrt::Shape({2, 2}));
+  }
+  static HostBuffer ShortArg0() {
+    return AsHostBuffer<float>({1.0, 2.0}, xla::ifrt::Shape({1, 2}));
+  }
+  static HostBuffer Arg1() {
+    return AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+                                10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0},
+                               xla::ifrt::Shape({2, 8}));
+  }
+
+  // Output 0 of `simple.mlir` for `Arg0()` and `Arg1()`: their product. Its
+  // first row is the product of `ShortArg0()` and `Arg1()`.
+  static HostBuffer FullOutput0() {
+    return AsHostBuffer<float>(
+        {19.0, 22.0, 25.0, 28.0, 31.0, 34.0, 37.0, 40.0,  //
+         39.0, 46.0, 53.0, 60.0, 67.0, 74.0, 81.0, 88.0},
+        xla::ifrt::Shape({2, 8}));
+  }
+
+  std::shared_ptr<xla::ifrt::Client> ifrt_client_;
+  IfrtLoadedVariableRegistry ifrt_loaded_variable_registry_;
+  std::unique_ptr<tsl::thread::ThreadPool> thread_pool_;
+  std::shared_ptr<std::vector<RecordedTransfer>> recorded_transfers_ =
+      std::make_shared<std::vector<RecordedTransfer>>();
+};
+
+TEST_F(StableHloRunnerUpperBoundInputTest,
+       ShortInputIsTransferredWithStaticShape) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHloRunner> runner,
+                          CreateSimpleRunner());
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla_serving::Value> outputs,
+      runner->Execute({xla_serving::Value(ShortArg0()), xla_serving::Value(Arg1())},
+                      {.allow_short_inputs = true}, RunContext{}));
+
+  // The executor gets the one row of arg0 with the shape to allocate for it.
+  EXPECT_THAT(*recorded_transfers_,
+              ElementsAre(ShortTransfer(xla::ifrt::Shape({1, 2}),
+                                        xla::ifrt::Shape({2, 2})),
+                          FullTransfer(xla::ifrt::Shape({2, 8}))));
+  // The outputs have the two rows that a full input gives them. Row 0 is the
+  // first row of `FullOutput0()`. Row 1 is the result for the zeros that the
+  // mock executor pads with; a real executor leaves it undefined.
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_THAT(outputs[0].Get<HostBuffer>(),
+              HostBufferEq(AsHostBuffer<float>(
+                  {19.0, 22.0, 25.0, 28.0, 31.0, 34.0, 37.0, 40.0,  //
+                   0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+                  xla::ifrt::Shape({2, 8}))));
+}
+
+TEST_F(StableHloRunnerUpperBoundInputTest,
+       ShortAndFullInputsShareOneExecutable) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHloRunner> runner,
+                          CreateSimpleRunner());
+  ASSERT_OK(runner->Execute({xla_serving::Value(ShortArg0()), xla_serving::Value(Arg1())},
+                            {.allow_short_inputs = true}, RunContext{}));
+  recorded_transfers_->clear();
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla_serving::Value> outputs,
+      runner->Execute({xla_serving::Value(Arg0()), xla_serving::Value(Arg1())}, RunContext{}));
+
+  // The full input runs on the executable that was created for the short
+  // input, and is transferred as a regular input.
+  EXPECT_EQ(runner->num_executables(), 1);
+  EXPECT_THAT(*recorded_transfers_,
+              ElementsAre(FullTransfer(xla::ifrt::Shape({2, 2})),
+                          FullTransfer(xla::ifrt::Shape({2, 8}))));
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_THAT(outputs[0].Get<HostBuffer>(), HostBufferEq(FullOutput0()));
+}
+
+TEST_F(StableHloRunnerUpperBoundInputTest,
+       ShortInputIsTransferredWithParameterLayout) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHloRunner> runner,
+                          CreateSimpleRunner());
+
+  ASSERT_OK(runner->Execute({xla_serving::Value(ShortArg0()), xla_serving::Value(Arg1())},
+                            {.allow_short_inputs = true}, RunContext{}));
+
+  // The model has no weights, so arg0 is parameter 0 of the executable.
+  TF_ASSERT_OK_AND_ASSIGN(xla::ifrt::LoadedExecutableRef executable,
+                          StableHloRunnerTestPeer::GetIfrtExecutable(*runner));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<std::shared_ptr<const xla::PjRtLayout>> parameter_layouts,
+      executable->GetParameterLayouts());
+  ASSERT_EQ(parameter_layouts.size(), 2);
+  ASSERT_NE(parameter_layouts[0], nullptr);
+  // The executor gets the layout of that parameter with the short input, and
+  // no layout with the full input.
+  ASSERT_EQ(recorded_transfers_->size(), 2);
+  const std::shared_ptr<const xla::PjRtLayout>& arg0_layout =
+      (*recorded_transfers_)[0].static_layout;
+  ASSERT_NE(arg0_layout, nullptr);
+  EXPECT_EQ(*arg0_layout, *parameter_layouts[0]);
+  EXPECT_EQ((*recorded_transfers_)[1].static_layout, nullptr);
+}
+
+TEST_F(StableHloRunnerUpperBoundInputTest,
+       RejectsShortInputWithoutAllowShortInputs) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHloRunner> runner,
+                          CreateSimpleRunner());
+
+  // The caller does not say that it discards what the model computes from the
+  // row that is missing.
+  EXPECT_THAT(runner->Execute({xla_serving::Value(ShortArg0()), xla_serving::Value(Arg1())},
+                              RunContext{}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("allow_short_inputs")));
+  EXPECT_THAT(*recorded_transfers_, IsEmpty());
+}
+
+TEST_F(StableHloRunnerUpperBoundInputTest,
+       RejectsInputThatDoesNotFitStaticShape) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHloRunner> runner,
+                          CreateSimpleRunner());
+
+  // The static shape of arg0 is f32[2,2]. These shapes have more rows, a
+  // larger or a smaller other dimension, or another rank.
+  for (const xla::ifrt::Shape& bad_shape :
+       {xla::ifrt::Shape({3, 2}), xla::ifrt::Shape({1, 4}),
+        xla::ifrt::Shape({2, 1}), xla::ifrt::Shape({2}),
+        xla::ifrt::Shape({1, 2, 1}), xla::ifrt::Shape({})}) {
+    const HostBuffer bad_arg0 = AsHostBuffer<float>(
+        std::vector<float>(bad_shape.num_elements(), 1.0f), bad_shape);
+    EXPECT_THAT(runner->Execute({xla_serving::Value(bad_arg0), xla_serving::Value(Arg1())},
+                                {.allow_short_inputs = true}, RunContext{}),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("does not fit its static shape")))
+        << "arg0 of shape " << bad_shape;
+  }
+  EXPECT_THAT(*recorded_transfers_, IsEmpty());
+}
+
+TEST_F(StableHloRunnerUpperBoundInputTest, ShortInputRequiresParameterLayouts) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHloRunner> runner,
+                          CreateSimpleRunner());
+  // Create the executable, and then make it one that does not report its
+  // parameter layouts.
+  ASSERT_OK(
+      runner->Execute({xla_serving::Value(Arg0()), xla_serving::Value(Arg1())}, RunContext{}));
+  ASSERT_OK(StableHloRunnerTestPeer::SetParameterLayoutsError(
+      runner.get(),
+      absl::UnimplementedError("No parameter layouts for this test.")));
+  recorded_transfers_->clear();
+
+  EXPECT_THAT(runner->Execute({xla_serving::Value(ShortArg0()), xla_serving::Value(Arg1())},
+                              {.allow_short_inputs = true}, RunContext{}),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("No parameter layouts for this test.")));
+  EXPECT_THAT(*recorded_transfers_, IsEmpty());
+
+  // A full input does not need the layouts.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla_serving::Value> outputs,
+      runner->Execute({xla_serving::Value(Arg0()), xla_serving::Value(Arg1())}, RunContext{}));
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_THAT(outputs[0].Get<HostBuffer>(), HostBufferEq(FullOutput0()));
+}
+
+TEST_F(StableHloRunnerUpperBoundInputTest,
+       ShortInputRequiresH2DTransferExecutor) {
+  TF_ASSERT_OK_AND_ASSIGN(StableHlo::Spec spec, SimpleModelSpec());
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<StableHloRunner> runner,
+      CreateRunner(std::move(spec), /*h2d_factory=*/nullptr));
+
+  EXPECT_THAT(runner->Execute({xla_serving::Value(ShortArg0()), xla_serving::Value(Arg1())},
+                              {.allow_short_inputs = true}, RunContext{}),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("has no H2DTransferExecutor")));
+
+  // A full input does not need an executor.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla_serving::Value> outputs,
+      runner->Execute({xla_serving::Value(Arg0()), xla_serving::Value(Arg1())}, RunContext{}));
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_THAT(outputs[0].Get<HostBuffer>(), HostBufferEq(FullOutput0()));
+}
+
+TEST_F(StableHloRunnerUpperBoundInputTest,
+       ShortInputRequiresSingleDeviceSharding) {
+  ASSERT_GE(ifrt_client_->addressable_devices().size(), 4);
+  // Both inputs are replicated over four devices.
+  TF_ASSERT_OK_AND_ASSIGN(StableHlo::Spec spec, SimpleModelSpec());
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<StableHloRunner> runner,
+      CreateRunner(std::move(spec), MockPaddingFactory(),
+                   /*optimizer=*/nullptr,
+                   std::make_shared<const AssignedDevices>(AssignedDevices{
+                       .device_assignment = std::vector<int>{
+                           /*device0*/ 0, 0, 0, 0, /*device1*/ 0, 0, 0, 1,
+                           /*device2*/ 1, 0, 0, 0, /*device3*/ 1, 0, 0, 1},
+                       .num_replicas = 1,
+                       .num_cores_per_replica = 4})));
+
+  EXPECT_THAT(runner->Execute({xla_serving::Value(ShortArg0()), xla_serving::Value(Arg1())},
+                              {.allow_short_inputs = true}, RunContext{}),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("spans more than one device")));
+  EXPECT_THAT(*recorded_transfers_, IsEmpty());
+
+  // A full input runs on four devices as usual.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla_serving::Value> outputs,
+      runner->Execute({xla_serving::Value(Arg0()), xla_serving::Value(Arg1())}, RunContext{}));
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_THAT(outputs[0].Get<HostBuffer>(), HostBufferEq(FullOutput0()));
+}
+
+TEST_F(StableHloRunnerUpperBoundInputTest,
+       ShortInputIsFlattenedForOptimizedModule) {
+  // The optimized module takes the f32[4,3] input as f32[12].
+  FlattenInputsTestOptimizer optimizer;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHloRunner> runner,
+                          CreateRunner(ReshapeModelSpec({4, 3}, {12}),
+                                       MockPaddingFactory(), &optimizer));
+
+  // Two of the four rows.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla_serving::Value> outputs,
+      runner->Execute(
+          {xla_serving::Value(AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0, 5.0, 6.0},
+                                          xla::ifrt::Shape({2, 3})))},
+          {.allow_short_inputs = true}, RunContext{}));
+
+  // The executor gets the six elements flattened, with the flattened static
+  // shape to allocate for them.
+  EXPECT_THAT(*recorded_transfers_,
+              ElementsAre(ShortTransfer(xla::ifrt::Shape({6}),
+                                        xla::ifrt::Shape({12}))));
+  // The module returns its input: the six elements, and the zeros that the
+  // mock executor pads with.
+  ASSERT_EQ(outputs.size(), 1);
+  EXPECT_THAT(outputs[0].Get<HostBuffer>(),
+              HostBufferEq(AsHostBuffer<float>(
+                  {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+                  xla::ifrt::Shape({12}))));
+}
+
+TEST_F(StableHloRunnerUpperBoundInputTest, RejectsShortInputThatIsNotRowMajor) {
+  // The optimized module takes the f32[4,3] input as f32[12].
+  FlattenInputsTestOptimizer optimizer;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHloRunner> runner,
+                          CreateRunner(ReshapeModelSpec({4, 3}, {12}),
+                                       MockPaddingFactory(), &optimizer));
+  // Two of the four rows, stored column by column: the next row is one element
+  // further, and the next column two.
+  auto storage = std::make_shared<std::vector<float>>(
+      std::vector<float>{1.0, 2.0, 3.0, 4.0, 5.0, 6.0});
+  constexpr int64_t kF32Bytes = sizeof(float);
+  HostBuffer column_major_input(
+      storage->data(), xla::ifrt::DType(xla::ifrt::DType::kF32),
+      xla::ifrt::Shape({2, 3}),
+      absl::InlinedVector<int64_t, 4>{kF32Bytes, 2 * kF32Bytes}, storage);
+
+  // Its bytes are not the first bytes of the flattened static shape.
+  EXPECT_THAT(runner->Execute({xla_serving::Value(std::move(column_major_input))},
+                              {.allow_short_inputs = true}, RunContext{}),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("dense and row-major")));
+  EXPECT_THAT(*recorded_transfers_, IsEmpty());
+}
+
+TEST_F(StableHloRunnerUpperBoundInputTest, RejectsShortInputWithOtherReshape) {
+  // The optimized module takes the f32[4,3] input as f32[2,6].
+  FlattenInputsTestOptimizer optimizer;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHloRunner> runner,
+                          CreateRunner(ReshapeModelSpec({4, 3}, {2, 6}),
+                                       MockPaddingFactory(), &optimizer));
+
+  // Two of the four rows are not the first rows of f32[2,6].
+  EXPECT_THAT(
+      runner->Execute(
+          {xla_serving::Value(AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0, 5.0, 6.0},
+                                          xla::ifrt::Shape({2, 3})))},
+          {.allow_short_inputs = true}, RunContext{}),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("can only be flattened to rank 1")));
+  EXPECT_THAT(*recorded_transfers_, IsEmpty());
+
+  // A full input is reshaped as usual.
+  EXPECT_OK(runner->Execute(
+      {xla_serving::Value(AsHostBuffer<float>(
+          {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0},
+          xla::ifrt::Shape({4, 3})))},
+      RunContext{}));
+}
+
+TEST_F(StableHloRunnerUpperBoundInputTest, RejectsShortInputWithHostTranspose) {
+  // The optimized module takes the f32[2,2,3,2] input transposed on the host
+  // and flattened.
+  FlattenInputsTestOptimizer optimizer(/*nchw_transposed_args=*/{0});
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHloRunner> runner,
+                          CreateRunner(ReshapeModelSpec({2, 2, 3, 2}, {24}),
+                                       MockPaddingFactory(), &optimizer));
+
+  // One of the two rows.
+  EXPECT_THAT(
+      runner->Execute(
+          {xla_serving::Value(AsHostBuffer<float>(std::vector<float>(12, 1.0f),
+                                          xla::ifrt::Shape({1, 2, 3, 2})))},
+          {.allow_short_inputs = true}, RunContext{}),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("transposed on the host")));
+  EXPECT_THAT(*recorded_transfers_, IsEmpty());
+
+  // A full input is transposed as usual.
+  EXPECT_OK(runner->Execute(
+      {xla_serving::Value(AsHostBuffer<float>(std::vector<float>(24, 1.0f),
+                                      xla::ifrt::Shape({2, 2, 3, 2})))},
+      RunContext{}));
+}
+
+// Returns a shape bucket with one weight and two user inputs. User input 0,
+// f32[2,2], is an upper-bound input.
+StableHlo::Spec BucketWithUpperBoundInput() {
+  return {
+      .inputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                  .shape = ArgShape{3},
+                  .sharding = xla::HloSharding::Replicate()},
+                 {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                  .shape = ArgShape({2, 2}),
+                  .sharding = xla::HloSharding::Replicate(),
+                  .leading_dim_is_upper_bound = true},
+                 {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                  .shape = ArgShape({2, 8}),
+                  .sharding = xla::HloSharding::Replicate()}},
+      .outputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                   .shape = ArgShape({2, 2}),
+                   .sharding = xla::HloSharding::Replicate()}},
+      .mlir_module = std::string("mock_mlir"),
+      .mlir_module_kept_var_idx = {0, 1, 2},
+  };
+}
+
+// Returns `ModelIoMetadata::GetUserInputStaticShapes()` for a model with the
+// shape `buckets`, which have one weight like `BucketWithUpperBoundInput()`.
+absl::StatusOr<std::vector<std::optional<xla::ifrt::Shape>>>
+GetUserInputStaticShapes(std::vector<StableHlo::Spec> buckets,
+                         int num_user_inputs = 2) {
+  TF_ASSIGN_OR_RETURN(std::unique_ptr<StableHlo> stablehlo,
+                      StableHlo::Create(std::move(buckets)));
+  return ModelIoMetadata::GetUserInputStaticShapes(
+      *stablehlo, /*num_weights=*/1, num_user_inputs);
+}
+
+TEST(GetUserInputStaticShapesTest, ReturnsStaticShapeOfUpperBoundInput) {
+  EXPECT_THAT(GetUserInputStaticShapes({BucketWithUpperBoundInput()}),
+              IsOkAndHolds(ElementsAre(Optional(xla::ifrt::Shape({2, 2})),
+                                       Eq(std::nullopt))));
+}
+
+TEST(GetUserInputStaticShapesTest, ReturnsNothingWithoutUpperBoundInput) {
+  StableHlo::Spec bucket = BucketWithUpperBoundInput();
+  bucket.inputs[1].leading_dim_is_upper_bound = false;
+
+  EXPECT_THAT(GetUserInputStaticShapes({bucket}), IsOkAndHolds(IsEmpty()));
+}
+
+TEST(GetUserInputStaticShapesTest, AcceptsSameStaticShapeInEveryBucket) {
+  EXPECT_THAT(GetUserInputStaticShapes(
+                  {BucketWithUpperBoundInput(), BucketWithUpperBoundInput()}),
+              IsOkAndHolds(ElementsAre(Optional(xla::ifrt::Shape({2, 2})),
+                                       Eq(std::nullopt))));
+}
+
+TEST(GetUserInputStaticShapesTest, RejectsDifferentStaticShapesInBuckets) {
+  StableHlo::Spec other_bucket = BucketWithUpperBoundInput();
+  other_bucket.inputs[1].shape = ArgShape({4, 2});
+
+  EXPECT_THAT(
+      GetUserInputStaticShapes({BucketWithUpperBoundInput(), other_bucket}),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("same shape in every shape bucket")));
+}
+
+TEST(GetUserInputStaticShapesTest, RejectsInputMarkedInOnlyOneBucket) {
+  StableHlo::Spec unmarked_bucket = BucketWithUpperBoundInput();
+  unmarked_bucket.inputs[1].leading_dim_is_upper_bound = false;
+
+  EXPECT_THAT(
+      GetUserInputStaticShapes({BucketWithUpperBoundInput(), unmarked_bucket}),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("in bucket #0 but not in bucket #1")));
+  EXPECT_THAT(
+      GetUserInputStaticShapes({unmarked_bucket, BucketWithUpperBoundInput()}),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("in bucket #1 but not in bucket #0")));
+}
+
+TEST(GetUserInputStaticShapesTest, RejectsPolymorphicUpperBoundInput) {
+  StableHlo::Spec bucket = BucketWithUpperBoundInput();
+  bucket.inputs[1].shape = ArgShape({std::nullopt, 2});
+
+  EXPECT_THAT(
+      GetUserInputStaticShapes({bucket}),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("polymorphic")));
+}
+
+TEST(GetUserInputStaticShapesTest, RejectsScalarUpperBoundInput) {
+  StableHlo::Spec bucket = BucketWithUpperBoundInput();
+  bucket.inputs[1].shape = ArgShape();
+
+  EXPECT_THAT(
+      GetUserInputStaticShapes({bucket}),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("scalar")));
+}
+
+TEST(GetUserInputStaticShapesTest, RejectsUpperBoundInputWithInvalidDimension) {
+  StableHlo::Spec bucket = BucketWithUpperBoundInput();
+  bucket.inputs[1].shape = ArgShape({-1, 2});
+
+  EXPECT_THAT(GetUserInputStaticShapes({bucket}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("must be non-negative")));
+}
+
+TEST(GetUserInputStaticShapesTest, RejectsBucketWithTooFewInputs) {
+  // The bucket has two user inputs after its weight.
+  EXPECT_THAT(GetUserInputStaticShapes({BucketWithUpperBoundInput()},
+                                       /*num_user_inputs=*/3),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("user input #2 is its input #3")));
 }
 
 class StableHloRunnerExecuteOptionsTest : public ::testing::Test {
