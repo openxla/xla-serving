@@ -17,23 +17,25 @@
 // This file is responsible for setting up the server, loading models, and
 // handling requests.
 #include <cstddef>
-#if ENABLE_TF == 1
 #include <cstdint>
-#endif
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "absl/flags/flag.h"  // from @abseil-cpp
 #include "absl/flags/parse.h"  // from @abseil-cpp
 #include "absl/log/check.h"  // from @abseil-cpp
 #include "absl/log/log.h"  // from @abseil-cpp
+#include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/str_cat.h"  // from @abseil-cpp
+#include "absl/time/time.h"  // from @abseil-cpp
 #include "include/grpcpp/security/server_credentials.h"  // from @grpc
 #include "include/grpcpp/server.h"  // from @grpc
 #include "include/grpcpp/server_builder.h"  // from @grpc
 #include "protos/grpc/model_server_config.pb.h"  // from @xla_serving
 #include "runtime/serving/gcp/auth/utils.h"  // from @xla_serving
+#include "runtime/serving/gcp/server/model_config_poller.h"  // from @xla_serving
 #include "runtime/serving/gcp/server/orbax_callback_grpc_server.h"  // from @xla_serving
 #include "google/protobuf/text_format.h"
 #include "xla/tsl/platform/env.h"  // from @xla
@@ -49,6 +51,9 @@ ABSL_FLAG(std::string, model_name, "", "Name of the model.");
 ABSL_FLAG(std::string, model_path, "", "Path to the model.");
 ABSL_FLAG(std::string, model_config_file, "",
           "Path to ModelServerConfig file in text format.");
+ABSL_FLAG(int64_t, model_config_file_poll_wait_seconds, 0,
+          "Interval in seconds between polling --model_config_file for "
+          "updates. If 0, polling is disabled.");
 
 ABSL_FLAG(std::string, server_private_key_path, "",
           "Path to the server's private key file for SSL/TLS.");
@@ -134,6 +139,18 @@ void RunServer() {
                   "--model_path must be specified.";
   }
 
+  int64_t poll_wait_seconds =
+      absl::GetFlag(FLAGS_model_config_file_poll_wait_seconds);
+  if (poll_wait_seconds < 0) {
+    LOG(FATAL) << "--model_config_file_poll_wait_seconds must be "
+                  "non-negative, got "
+               << poll_wait_seconds;
+  }
+  if (poll_wait_seconds > 0 && !has_config) {
+    LOG(FATAL) << "--model_config_file_poll_wait_seconds requires "
+                  "--model_config_file to be specified.";
+  }
+
   xla_serving::serving::OrbaxCallbackGrpcServerOptions options;
 #if ENABLE_TF == 1
   options.enable_lazy_loading = absl::GetFlag(FLAGS_enable_lazy_loading);
@@ -164,12 +181,12 @@ void RunServer() {
   LOG(INFO) << "Server address: " << server_address;
   absl::StatusOr<std::unique_ptr<xla_serving::serving::OrbaxCallbackGrpcServer>>
       service_or;
+  std::string last_applied_config_content;
   if (has_config) {
-    std::string config_content;
     TF_CHECK_OK(tsl::ReadFileToString(tsl::Env::Default(), model_config_file,
-                                      &config_content));
+                                      &last_applied_config_content));
     xla_serving::serving::ModelServerConfig model_server_config;
-    if (!google::protobuf::TextFormat::ParseFromString(config_content,
+    if (!google::protobuf::TextFormat::ParseFromString(last_applied_config_content,
                                              &model_server_config)) {
       LOG(FATAL) << "Failed to parse ModelServerConfig from "
                  << model_config_file;
@@ -204,6 +221,17 @@ void RunServer() {
     LOG(FATAL) << "Failed to build server and start server";
   }
   LOG(INFO) << "JAX Serving listening on " << server_address;
+
+  std::unique_ptr<xla_serving::serving::ModelConfigPoller> config_poller;
+  if (has_config && poll_wait_seconds > 0) {
+    config_poller = std::make_unique<xla_serving::serving::ModelConfigPoller>(
+        model_config_file, absl::Seconds(poll_wait_seconds),
+        std::move(last_applied_config_content),
+        [service = service_or.value().get()](
+            const xla_serving::serving::ModelServerConfig& new_config) {
+          return service->ReloadConfig(new_config);
+        });
+  }
 
   server->Wait();
 }
