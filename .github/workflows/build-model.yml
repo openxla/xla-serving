@@ -110,13 +110,7 @@ jobs:
 
       - name: Install Test Dependencies and Run Pytest
         run: |
-          EXTRAS="test,torch"
-          # TensorFlow doesn't support Python 3.14 yet, TF tests are skipped
-          # when it's not installed (see conftest.py).
-          if [ "${{ matrix.python-version }}" != "3.14" ]; then
-            EXTRAS="${EXTRAS},tf"
-          fi
-          uv pip install ".[${EXTRAS}]"
+          uv pip install ".[test,torch,tf]"
           uv pip uninstall triton 2>/dev/null || true
           pytest -v -s --full-trace -n auto xla_saved_model/ data/cpu_embedding/python/embedding_utils_test.py
 

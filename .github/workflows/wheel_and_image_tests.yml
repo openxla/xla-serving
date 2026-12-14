@@ -212,14 +212,9 @@ jobs:
           data_whl="${data_wheels[0]}"
           runner_whl="${runner_wheels[0]}"
 
-          extras="test,torch"
-          # TensorFlow does not support Python 3.14 yet; TF tests are skipped via conftest.py.
-          if [[ "${PYTHON_VERSION}" != "3.14" ]]; then
-            extras="${extras},tf"
-          fi
           # Install extras directly from the staged wheel file so uv never
           # rebuilds local "." over the staged wheel under test.
-          uv pip install "./${pure_whl}[${extras}]" "./${data_whl}" "./${runner_whl}"
+          uv pip install "./${pure_whl}[test,torch,tf]" "./${data_whl}" "./${runner_whl}"
           uv pip uninstall triton 2>/dev/null || true
 
           # Verify standalone clean-directory imports of the published wheels
