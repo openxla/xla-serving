@@ -25,6 +25,8 @@ limitations under the License.
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/status_matchers.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
+#include "data/kernels/api.h"  // from @xla_serving
+#include "data/test_utils/shape.h"  // from @xla_serving
 #include "xla/python/ifrt/shape.h"  // from @xla
 
 namespace xla_serving::data::kernel {
@@ -32,6 +34,7 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::xla_serving::data::test_utils::PartialShapeOrDie;
 using ::testing::HasSubstr;
 using ::xla::ifrt::Shape;
 
@@ -73,6 +76,39 @@ TEST(ShapeUtilsTest, Predicates) {
   EXPECT_TRUE(ShapeUtils::IsMatrixOrHigher(tensor3d));
 }
 
+TEST(ShapeUtilsTest, PartialShapePredicates) {
+  // The predicates look only at the rank, so unknown dimensions don't matter.
+  const api::PartialShape scalar = xla::ifrt::Shape({});
+  const api::PartialShape vector = PartialShapeOrDie({api::Dim::Unknown()});
+  const api::PartialShape matrix =
+      PartialShapeOrDie({api::Dim::Static(2), api::Dim::Unknown()});
+  const api::PartialShape tensor3d = PartialShapeOrDie(
+      {api::Dim::Unknown(), api::Dim::Unknown(), api::Dim::Static(4)});
+
+  EXPECT_TRUE(ShapeUtils::IsScalar(scalar));
+  EXPECT_FALSE(ShapeUtils::IsScalar(vector));
+  EXPECT_FALSE(ShapeUtils::IsScalar(matrix));
+
+  EXPECT_TRUE(ShapeUtils::IsVector(vector));
+  EXPECT_FALSE(ShapeUtils::IsVector(scalar));
+  EXPECT_FALSE(ShapeUtils::IsVector(matrix));
+
+  EXPECT_FALSE(ShapeUtils::IsVectorOrHigher(scalar));
+  EXPECT_TRUE(ShapeUtils::IsVectorOrHigher(vector));
+  EXPECT_TRUE(ShapeUtils::IsVectorOrHigher(matrix));
+  EXPECT_TRUE(ShapeUtils::IsVectorOrHigher(tensor3d));
+
+  EXPECT_TRUE(ShapeUtils::IsMatrix(matrix));
+  EXPECT_FALSE(ShapeUtils::IsMatrix(scalar));
+  EXPECT_FALSE(ShapeUtils::IsMatrix(vector));
+  EXPECT_FALSE(ShapeUtils::IsMatrix(tensor3d));
+
+  EXPECT_FALSE(ShapeUtils::IsMatrixOrHigher(scalar));
+  EXPECT_FALSE(ShapeUtils::IsMatrixOrHigher(vector));
+  EXPECT_TRUE(ShapeUtils::IsMatrixOrHigher(matrix));
+  EXPECT_TRUE(ShapeUtils::IsMatrixOrHigher(tensor3d));
+}
+
 TEST(ShapeUtilsTest, MakeShape) {
   EXPECT_THAT(ShapeUtils::MakeShape(std::vector<int32_t>{2, 3}),
               IsOkAndHolds(Shape({2, 3})));
@@ -103,10 +139,10 @@ TEST(ShapeUtilsTest, MakeShape) {
 
   // Overflow
   constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
-  EXPECT_THAT(ShapeUtils::MakeShape(std::vector<int64_t>{kInt64Max, 2}),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("would have more than (2**63 - 1) / 128 "
-                                 "elements")));
+  EXPECT_THAT(
+      ShapeUtils::MakeShape(std::vector<int64_t>{kInt64Max, 2}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("would have more than (2**63 - 1) / 128 elements")));
 }
 
 TEST(ShapeUtilsTest, Large) {
@@ -119,10 +155,6 @@ TEST(ShapeUtilsTest, Large) {
               IsOkAndHolds(Shape({one, max})));
   EXPECT_THAT(ShapeUtils::MakeShape(absl::MakeConstSpan({max, one})),
               IsOkAndHolds(Shape({max, 1})));
-  EXPECT_THAT(ShapeUtils::MakeShape(absl::MakeConstSpan({int64_t{0}, max})),
-              IsOkAndHolds(Shape({0, max})));
-  EXPECT_THAT(ShapeUtils::MakeShape(absl::MakeConstSpan({max, int64_t{0}})),
-              IsOkAndHolds(Shape({max, 0})));
   EXPECT_THAT(ShapeUtils::MakeShape(absl::MakeConstSpan({one << 55})),
               IsOkAndHolds(Shape({one << 55})));
   EXPECT_THAT(
@@ -131,6 +163,8 @@ TEST(ShapeUtilsTest, Large) {
   EXPECT_THAT(ShapeUtils::MakeShape(
                   absl::MakeConstSpan({500, 500, 500, 500, 500, 500})),
               IsOkAndHolds(Shape({500, 500, 500, 500, 500, 500})));
+  EXPECT_THAT(ShapeUtils::MakeShape(absl::MakeConstSpan({int64_t{0}, max})),
+              IsOkAndHolds(Shape({0, max})));
 }
 
 TEST(ShapeUtilsTest, Overflow) {
@@ -138,17 +172,19 @@ TEST(ShapeUtilsTest, Overflow) {
   int64_t max = std::numeric_limits<int64_t>::max() / 128;
   std::vector<std::vector<int64_t>> overflows = {
       {max + 1},
-      {0, max + 1},
-      {max + 1, 0},
       {2, (max / 2) + 1},
       {1 << 30, 1 << 30, 1 << 30},
       {1 << 5, (one << 60) + 1},
+      // Zero dimensions don't exempt the other dimensions from the bound.
+      {0, max + 1},
+      {max + 1, 0},
+      {2, 0, (max / 2) + 1},
   };
   for (const auto& overflow : overflows) {
-    EXPECT_THAT(ShapeUtils::MakeShape(overflow),
-                StatusIs(absl::StatusCode::kInvalidArgument,
-                         HasSubstr("would have more than (2**63 - 1) / 128 "
-                                   "elements")));
+    EXPECT_THAT(
+        ShapeUtils::MakeShape(overflow),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("would have more than (2**63 - 1) / 128 elements")));
   }
 }
 
@@ -205,6 +241,30 @@ TEST(ShapeUtilsTest, NumElements) {
   EXPECT_THAT(ShapeUtils::NumElements({-1, 0}),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("Invalid dimension size -1")));
+}
+
+TEST(ShapeUtilsTest, SliceDebugString) {
+  EXPECT_EQ(ShapeUtils::SliceDebugString(Shape({}), 0), "");
+  EXPECT_EQ(ShapeUtils::SliceDebugString(Shape({5}), 3), "[3]");
+  EXPECT_EQ(ShapeUtils::SliceDebugString(Shape({2, 3}), 0), "[0,0]");
+  EXPECT_EQ(ShapeUtils::SliceDebugString(Shape({2, 3}), 4), "[1,1]");
+  EXPECT_EQ(ShapeUtils::SliceDebugString(Shape({2, 3, 4}), 19), "[1,1,3]");
+}
+
+TEST(ShapeUtilsTest, ComputeFlatInnerAndOuterDims) {
+  EXPECT_THAT(ShapeUtils::ComputeFlatInnerDims({2, 3, 4, 5}, 2),
+              testing::ElementsAre(24, 5));
+  EXPECT_THAT(ShapeUtils::ComputeFlatInnerDims({2, 3, 4, 5}, 3),
+              testing::ElementsAre(6, 4, 5));
+  EXPECT_THAT(ShapeUtils::ComputeFlatInnerDims({5}, 2),
+              testing::ElementsAre(1, 5));
+
+  EXPECT_THAT(ShapeUtils::ComputeFlatOuterDims({2, 3, 4, 5}, 2),
+              testing::ElementsAre(2, 60));
+  EXPECT_THAT(ShapeUtils::ComputeFlatOuterDims({2, 3, 4, 5}, 3),
+              testing::ElementsAre(2, 3, 20));
+  EXPECT_THAT(ShapeUtils::ComputeFlatOuterDims({5}, 2),
+              testing::ElementsAre(5, 1));
 }
 
 }  // namespace

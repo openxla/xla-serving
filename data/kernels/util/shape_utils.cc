@@ -60,8 +60,8 @@ namespace {
 
 template <typename T>
 absl::StatusOr<Shape> MakeShapeHelper(const T* dims, int64_t n) {
-  // JAX Data does not support dynamic shapes unlike in TensorFlow (i.e.,
-  // unknown rank or unknown (negative) dimensions).
+  // Neptune Data does not support dynamic runtime shapes unlike in TensorFlow
+  // (i.e., unknown rank or unknown (negative) dimensions).
   if (n < 0) {
     return absl::InvalidArgumentError(
         absl::StrCat("Negative number of dimensions ", n));
@@ -77,9 +77,10 @@ absl::StatusOr<Shape> MakeShapeHelper(const T* dims, int64_t n) {
           absl::StrCat("Dimension sizes must be non-negative, got ", dim));
     }
     dim_vec.push_back(dim);
-    if (dim == 0) {
-      continue;
-    }
+    // Like `xla::ifrt::Shape::Create`, bound the product of the non-zero
+    // dimensions, so `Shape(dim_vec)` below never CHECK-fails on shapes such as
+    // [0, 2**56].
+    if (dim == 0) continue;
     num_elements = MultiplyWithoutOverflow(num_elements, dim);
     if (ABSL_PREDICT_FALSE(num_elements < 0 ||
                            num_elements > kMaxNumElements)) {
@@ -144,6 +145,59 @@ absl::StatusOr<int64_t> ShapeUtils::NumElements(
     }
   }
   return n;
+}
+
+std::string ShapeUtils::SliceDebugString(const Shape& shape,
+                                         const int64_t flat) {
+  // Special case rank 0 and 1
+  const int dims = shape.dims().size();
+  if (dims == 0) return "";
+  if (dims == 1) return absl::StrCat("[", flat, "]");
+
+  // Compute strides
+  absl::InlinedVector<int64_t, 32UL> strides(dims);
+  strides.back() = 1;
+  for (int i = dims - 2; i >= 0; i--) {
+    strides[i] = strides[i + 1] * shape.dims()[i + 1];
+  }
+
+  // Unflatten index
+  int64_t left = flat;
+  std::string result;
+  for (int i = 0; i < dims; i++) {
+    absl::StrAppend(&result, i ? "," : "[", left / strides[i]);
+    left %= strides[i];
+  }
+  absl::StrAppend(&result, "]");
+  return result;
+}
+
+absl::InlinedVector<int64_t, 4UL> ShapeUtils::ComputeFlatInnerDims(
+    absl::Span<const int64_t> orig, int64_t num_out_dims) {
+  absl::InlinedVector<int64_t, 4UL> out_dims(num_out_dims, 0);
+  int64_t offset = orig.size() - num_out_dims;
+  for (int64_t out_dim = num_out_dims - 1; out_dim >= 0; --out_dim) {
+    const int64_t in_dim = out_dim + offset;
+    out_dims[out_dim] = in_dim < 0 ? 1 : orig[in_dim];
+  }
+  for (int64_t in_dim = 0; in_dim < offset; ++in_dim) {
+    out_dims[0] *= orig[in_dim];
+  }
+  return out_dims;
+}
+
+absl::InlinedVector<int64_t, 4UL> ShapeUtils::ComputeFlatOuterDims(
+    absl::Span<const int64_t> orig, int64_t num_out_dims) {
+  absl::InlinedVector<int64_t, 4UL> out_dims(num_out_dims, 0);
+  for (int64_t out_dim = 0; out_dim <= num_out_dims - 1; ++out_dim) {
+    out_dims[out_dim] =
+        out_dim >= static_cast<int64_t>(orig.size()) ? 1 : orig[out_dim];
+  }
+  for (int64_t in_dim = num_out_dims;
+       in_dim < static_cast<int64_t>(orig.size()); ++in_dim) {
+    out_dims[num_out_dims - 1] *= orig[in_dim];
+  }
+  return out_dims;
 }
 
 }  // namespace xla_serving::data::kernel
