@@ -121,7 +121,12 @@ TfSavedModelRunner::GetDefaultLoadOptions() {
           .release();
   // TODO: consider setting other options to make the default
   // options more suitable for the use case.
-  return tensorflow::tfrt_stub::SavedModel::Options(default_runtime);
+  tensorflow::tfrt_stub::SavedModel::Options options(default_runtime);
+  // `Execute` always dispatches through `graph_executor()`, so eagerly
+  // importing and compiling all user signatures during load is unused work.
+  options.enable_lazy_loading = true;
+  options.lazy_loading_use_graph_executor = true;
+  return options;
 }
 
 bool TfSavedModelRunner::ContainsFunction(
