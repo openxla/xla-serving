@@ -28,6 +28,7 @@
 #include "absl/algorithm/container.h"  // from @abseil-cpp
 #include "absl/base/call_once.h"  // from @abseil-cpp
 #include "absl/base/nullability.h"  // from @abseil-cpp
+#include "absl/cleanup/cleanup.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
 #include "absl/container/inlined_vector.h"  // from @abseil-cpp
 #include "absl/log/check.h"  // from @abseil-cpp
@@ -696,6 +697,32 @@ std::vector<Placement> ComputeDefaultOutputPlacements(
   return placements;
 }
 
+// Inspects `inputs` for a same-client single-device `DeviceBuffer` residing on
+// a device managed by this portable runner.
+template <typename ResourcesMap>
+absl::StatusOr<std::optional<xla::ifrt::DeviceListRef>>
+FindPortableDeviceListFromInputs(absl::Span<const xla_serving::Value> inputs,
+                                 xla::ifrt::Client& ifrt_client,
+                                 const ResourcesMap& device_list_to_resources_map) {
+  for (const xla_serving::Value& input : inputs) {
+    if (!input.IsType<xla_serving::DeviceBuffer>()) continue;
+    const xla::ifrt::ArrayRef& arr = input.Get<xla_serving::DeviceBuffer>().ifrt_array;
+    if (arr == nullptr || arr->client() != &ifrt_client) continue;
+    const xla::ifrt::DeviceListRef& src_devices = arr->sharding().devices();
+    if (src_devices == nullptr || src_devices->devices().size() != 1) continue;
+    if (device_list_to_resources_map.contains(src_devices)) {
+      return src_devices;
+    }
+    TF_ASSIGN_OR_RETURN(
+        xla::ifrt::DeviceListRef candidate,
+        ifrt_client.MakeDeviceList({src_devices->devices()[0]}));
+    if (device_list_to_resources_map.contains(candidate)) {
+      return candidate;
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 absl::StatusOr<std::optional<absl::Span<const xla::ifrt::MemoryKind>>>
@@ -799,6 +826,14 @@ absl::StatusOr<ModelIoMetadata> ModelIoMetadata::CreateFromStableHlo(
     if (cur_outputs != num_outputs) {
       return absl::InvalidArgumentError(
           "Mismatched number of outputs across buckets");
+    }
+    for (int j = 0; j < num_user_inputs; ++j) {
+      if (stablehlo.specs()[i].inputs[num_weights + j].placement !=
+          stablehlo.specs()[0].inputs[num_weights + j].placement) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Mismatched input placement across buckets for user input #", j,
+            ": bucket 0 vs bucket ", i));
+      }
     }
     for (int j = 0; j < num_outputs; ++j) {
       if (stablehlo.specs()[i].outputs[j].placement !=
@@ -1601,13 +1636,21 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
                                             /*selector=*/nullptr);
   xla::ifrt::DeviceListRef device_list = assigned_device_list_;
   if (IsPortableExecutable()) {
-    device_reservation = serving_core_selector_->ReserveDevice(
-        executable_bundle->program_fingerprint_with_timestamp);
-    const int device_id = device_reservation.device_index();
     TF_ASSIGN_OR_RETURN(
-        xla::ifrt::Device * device,
-        ifrt_client_->LookupDevice(xla::ifrt::DeviceId(device_id)));
-    TF_ASSIGN_OR_RETURN(device_list, ifrt_client_->MakeDeviceList({device}));
+        std::optional<xla::ifrt::DeviceListRef> matched_device_list,
+        FindPortableDeviceListFromInputs(inputs, *ifrt_client_,
+                                         device_list_to_resources_map_));
+    if (matched_device_list.has_value()) {
+      device_list = *std::move(matched_device_list);
+    } else {
+      device_reservation = serving_core_selector_->ReserveDevice(
+          executable_bundle->program_fingerprint_with_timestamp);
+      const int device_id = device_reservation.device_index();
+      TF_ASSIGN_OR_RETURN(
+          xla::ifrt::Device * device,
+          ifrt_client_->LookupDevice(xla::ifrt::DeviceId(device_id)));
+      TF_ASSIGN_OR_RETURN(device_list, ifrt_client_->MakeDeviceList({device}));
+    }
   }
   const auto resources_it = device_list_to_resources_map_.find(device_list);
   if (resources_it == device_list_to_resources_map_.end()) {
@@ -1811,61 +1854,24 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
         "aliasing, but this model was not.");
   }
 
-  TF_ASSIGN_OR_RETURN(
-      xla::ifrt::LoadedExecutable::ExecuteResult execution_result,
-      executable_bundle->ifrt_executable->Execute(
-          absl::MakeSpan(inputs_with_weights),
-          /*options=*/
-          {
-              .launch_id = xla_launch_id,
-              .fill_status = true,
-              // Executions issued by this runner are independent: data
-              // dependencies are tracked by IFRT array readiness, and Execute()
-              // blocks until completion so chained calls are already ordered.
-              // Use a distinct stream per execution so that backends honoring
-              // `execution_stream_id` (e.g. PjRt CPU, Pathways) do not
-              // serialize concurrent requests on the default stream 0.
-              .execution_stream_id =
-                  1 + static_cast<uint32_t>(xla_launch_id) %
-                          kNumExecutionStreams,
-          },
-          // IFRT requires an explicit device mapping when executing portable
-          //  or unbound executables. If the executable already has
-          // baked-in devices (bound), we pass std::nullopt to defer to the
-          // binary's ground truth.
-          /*devices=*/
-          !executable_bundle->ifrt_executable->devices().has_value()
-              ? std::make_optional(data_converter->device_list())
-              : std::nullopt));
-  TF_RETURN_IF_ERROR(execution_result.status.Await());
-  TF_RETURN_IF_ERROR(CheckResultsWrittenInPlace(caller_output_arrays,
-                                                execution_result.outputs));
-
+  const size_t num_outputs = executable_bundle->io_spec.outputs.size();
   std::vector<Placement> placements;
-  // Branch 1: Explicit runtime placement overrides.
-  // When the caller explicitly supplies `options.placements`, it takes
-  // precedence over model manifest declarations.
   if (!options.placements.empty()) {
-    if (options.placements.size() != execution_result.outputs.size()) {
+    if (options.placements.size() != num_outputs) {
       return absl::InvalidArgumentError(
-          absl::StrCat("Expected ", execution_result.outputs.size(),
-                       " placements, but got ", options.placements.size()));
+          absl::StrCat("Expected ", num_outputs, " placements, but got ",
+                       options.placements.size()));
     }
     placements = std::move(options.placements);
   } else {
-    // Branch 2: Manifest-declared placement with default host fallback.
     placements = default_output_placements_;
-    placements.resize(execution_result.outputs.size(), Placement::kHost);
+    placements.resize(num_outputs, Placement::kHost);
   }
-
-  // An output the caller gave host memory for goes to the host, whatever was
-  // asked for above: that memory is where the caller expects to find it.
   if (!options.output_host_buffers.empty()) {
-    if (options.output_host_buffers.size() != execution_result.outputs.size()) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Expected ", execution_result.outputs.size(),
-                       " output host buffers, but got ",
-                       options.output_host_buffers.size()));
+    if (options.output_host_buffers.size() != num_outputs) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Expected ", num_outputs, " output host buffers, but got ",
+          options.output_host_buffers.size()));
     }
     for (size_t i = 0; i < placements.size(); ++i) {
       if (options.output_host_buffers[i].has_value()) {
@@ -1873,6 +1879,54 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
       }
     }
   }
+  const bool all_device_outputs =
+      !placements.empty() &&
+      absl::c_all_of(placements,
+                     [](Placement p) { return p == Placement::kDevice; });
+
+  xla::ifrt::LoadedExecutable::ExecuteResult execution_result;
+  {
+    if (run_context.before_device_enqueue) {
+      run_context.before_device_enqueue();
+    }
+    absl::Cleanup enqueue_guard = [&run_context]() {
+      if (run_context.on_device_enqueued) {
+        run_context.on_device_enqueued();
+      }
+    };
+    TF_ASSIGN_OR_RETURN(
+        execution_result,
+        executable_bundle->ifrt_executable->Execute(
+            absl::MakeSpan(inputs_with_weights),
+            /*options=*/
+            {
+                .launch_id = xla_launch_id,
+                .fill_status = !all_device_outputs,
+                // Executions issued by this runner are independent: data
+                // dependencies are tracked by IFRT array readiness, and
+                // non-device runs block until completion so chained calls are
+                // already ordered. Use a distinct stream per execution so that
+                // backends honoring `execution_stream_id` (e.g. PjRt CPU,
+                // Pathways) do not serialize concurrent requests on the default
+                // stream 0.
+                .execution_stream_id =
+                    1 + static_cast<uint32_t>(xla_launch_id) %
+                            kNumExecutionStreams,
+            },
+            // IFRT requires an explicit device mapping when executing portable
+            // or unbound executables. If the executable already has
+            // baked-in devices (bound), we pass std::nullopt to defer to the
+            // binary's ground truth.
+            /*devices=*/
+            !executable_bundle->ifrt_executable->devices().has_value()
+                ? std::make_optional(data_converter->device_list())
+                : std::nullopt));
+  }
+  if (!all_device_outputs) {
+    TF_RETURN_IF_ERROR(execution_result.status.Await());
+  }
+  TF_RETURN_IF_ERROR(CheckResultsWrittenInPlace(caller_output_arrays,
+                                                execution_result.outputs));
 
   return data_converter->ConvertOutput(absl::MakeSpan(execution_result.outputs),
                                        *executable_bundle, placements,

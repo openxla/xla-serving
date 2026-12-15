@@ -199,6 +199,14 @@ absl::Status VerifyMultiBucketConsistency(
       return absl::InvalidArgumentError(
           "Mismatched number of outputs across buckets");
     }
+    for (int j = 0; j < num_user_inputs; ++j) {
+      if (stablehlo->specs()[i].inputs[num_weights + j].placement !=
+          stablehlo->specs()[0].inputs[num_weights + j].placement) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Mismatched input placement across buckets for user input #", j,
+            ": bucket 0 vs bucket ", i));
+      }
+    }
     for (int j = 0; j < num_outputs; ++j) {
       if (stablehlo->specs()[i].outputs[j].placement !=
           stablehlo->specs()[0].outputs[j].placement) {
@@ -225,10 +233,14 @@ absl::StatusOr<std::unique_ptr<LoadedStableHlo>> LoadedStableHlo::CreateForAot(
 
   TF_ASSIGN_OR_RETURN(std::vector<std::optional<ArgSpec>> weight_specs,
                       GetWeightSpecs(stablehlo, num_weights));
+  std::vector<ArgSpec> user_input_specs(
+      stablehlo->specs()[0].inputs.begin() + num_weights,
+      stablehlo->specs()[0].inputs.end());
 
   return absl::WrapUnique(new LoadedStableHlo(
       /*concrete_module_bundles=*/std::nullopt,
       /*symbolic_module_bundle=*/std::nullopt, std::move(weight_specs),
+      std::move(user_input_specs),
       /*output_specs=*/stablehlo->specs()[0].outputs, num_user_inputs,
       num_outputs,
       // TODO: Set has_streaming based on AOT executable metadata
@@ -415,10 +427,14 @@ absl::StatusOr<std::unique_ptr<LoadedStableHlo>> LoadedStableHlo::Create(
         concrete_module_bundles->begin()->second->bundle.module.get());
   }
 
+  std::vector<ArgSpec> user_input_specs(
+      stablehlo->specs()[0].inputs.begin() + num_weights,
+      stablehlo->specs()[0].inputs.end());
   return absl::WrapUnique(new LoadedStableHlo(
       std::move(concrete_module_bundles), std::move(symbolic_module_bundle),
-      std::move(weight_specs), /*output_specs=*/stablehlo->specs()[0].outputs,
-      num_user_inputs, num_outputs, has_streaming));
+      std::move(weight_specs), std::move(user_input_specs),
+      /*output_specs=*/stablehlo->specs()[0].outputs, num_user_inputs,
+      num_outputs, has_streaming));
 };
 
 absl::StatusOr<std::unique_ptr<LoadedStableHlo::ModuleBundle>>

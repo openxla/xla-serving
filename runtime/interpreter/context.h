@@ -74,6 +74,10 @@ struct RunContext {
   absl::flat_hash_map<std::string, xla::ifrt::ArrayRef>
       preallocated_output_arrays;
   absl::flat_hash_map<std::string, HostBuffer> preallocated_output_host_buffers;
+  // Optional callbacks invoked around accelerator executable enqueue in
+  // `StableHloRunnerBase::Execute`, strictly before awaiting completion.
+  std::function<void()> before_device_enqueue;
+  std::function<void()> on_device_enqueued;
 
   static RunContext Create(const RunOptions& run_options,
                            std::vector<Placement> resolved_placements = {},

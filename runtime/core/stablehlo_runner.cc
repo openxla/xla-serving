@@ -439,6 +439,20 @@ StableHloRunner::LookUpOrCreateExecutable(
   StablehloOptimizer::Args args;
   args.variable_indices.resize(module_bundle->input_offset);
   std::iota(args.variable_indices.begin(), args.variable_indices.end(), 0);
+  const int num_weights = loaded_stablehlo_->num_weights();
+  const std::vector<ArgSpec>& user_input_specs =
+      loaded_stablehlo_->user_input_specs();
+  for (int i = module_bundle->input_offset;
+       i < static_cast<int>(module_bundle->module_kept_var_indices.size());
+       ++i) {
+    const int user_input_idx =
+        module_bundle->module_kept_var_indices[i] - num_weights;
+    if (user_input_idx >= 0 &&
+        user_input_idx < static_cast<int>(user_input_specs.size()) &&
+        user_input_specs[user_input_idx].placement == Placement::kDevice) {
+      args.variable_indices.push_back(i);
+    }
+  }
   if (compile_options_.has_value()) {
     args.compile_options = &*compile_options_;
   }

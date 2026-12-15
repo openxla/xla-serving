@@ -65,10 +65,7 @@ absl::Status CancellableKernel::Run(ExecuteContext& context) {
     TF_ASSIGN_OR_RETURN(auto map,
                         output_signature_->UnflattenToMap(context.outputs));
     for (auto& [key, value] : map) {
-      if (!context.named_values.insert({key, std::move(value)}).second) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("Duplicate output key: ", key));
-      }
+      context.named_values.insert_or_assign(key, std::move(value));
     }
     context.outputs.clear();
   }
@@ -102,10 +99,7 @@ tsl::Future<> CancellableAsyncKernel::RunAsync(ExecuteContext& context) {
       auto map = output_signature_->UnflattenToMap(context.outputs);
       if (!map.ok()) return map.status();
       for (auto& [key, value] : *map) {
-        if (!context.named_values.insert({key, std::move(value)}).second) {
-          return absl::InvalidArgumentError(
-              absl::StrCat("Duplicate output key: ", key));
-        }
+        context.named_values.insert_or_assign(key, std::move(value));
       }
       context.outputs.clear();
     }
