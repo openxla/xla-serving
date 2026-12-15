@@ -285,6 +285,15 @@ absl::StatusOr<ModelVersionMetadata> ParseModelVersionFile(
                               .manifest_file_path = manifest_file_path};
 }
 
+// Returns true if the manifest marks the leading dimension of `type` as an
+// upper bound (`DimensionSize.is_upper_bound`). A mark on any other dimension
+// is ignored: the exporter only marks the leading dimension.
+bool LeadingDimIsUpperBound(const xla_saved_model_type::TensorType& type) {
+  const google::protobuf::RepeatedPtrField<xla_saved_model_type::DimensionSize>&
+      dimension_sizes = type.shape().shape_with_known_rank().dimension_sizes();
+  return !dimension_sizes.empty() && dimension_sizes[0].is_upper_bound();
+}
+
 }  // namespace
 
 absl::StatusOr<ArgSpec> ConvertToArgSpec(
@@ -318,6 +327,7 @@ absl::StatusOr<ArgSpec> ConvertToArgSpec(
       .sharding = std::move(hlo_sharding),
       .layout = std::move(layout),
       .placement = placement,
+      .leading_dim_is_upper_bound = LeadingDimIsUpperBound(type),
   };
 }
 

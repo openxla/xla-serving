@@ -59,6 +59,7 @@ using ::testing::_;
 using ::testing::AtLeast;
 using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::TestWithParam;
 using ::xla::ifrt::DType::Kind::kF16;
 using ::xla::ifrt::DType::Kind::kF32;
@@ -1109,6 +1110,34 @@ TEST(ToIfrtShapeTest, RejectsDynamicAndInvalidShapes) {
   EXPECT_THAT(dynamic_spec.TryGetIfrtShape(),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("Expected concrete shape")));
+}
+
+TEST(ArgSpecTest, DebugStringShowsLeadingDimUpperBound) {
+  ArgSpec arg_spec{
+      .dtype = xla::ifrt::DType(kF32),
+      .shape = ArgShape{8, 4},
+      .sharding = xla::HloSharding::Replicate(),
+  };
+  EXPECT_THAT(arg_spec.DebugString(),
+              Not(HasSubstr("leading_dim_is_upper_bound")));
+
+  arg_spec.leading_dim_is_upper_bound = true;
+
+  EXPECT_THAT(arg_spec.DebugString(),
+              HasSubstr("leading_dim_is_upper_bound: true"));
+}
+
+TEST(ArgSpecTest, EqualityIgnoresLeadingDimUpperBound) {
+  const ArgSpec arg_spec{
+      .dtype = xla::ifrt::DType(kF32),
+      .shape = ArgShape{8, 4},
+      .sharding = xla::HloSharding::Replicate(),
+  };
+  ArgSpec upper_bound_arg_spec = arg_spec;
+  upper_bound_arg_spec.leading_dim_is_upper_bound = true;
+
+  // The mark is an annotation. It does not change what the argument is.
+  EXPECT_EQ(arg_spec, upper_bound_arg_spec);
 }
 
 }  // namespace
