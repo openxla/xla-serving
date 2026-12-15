@@ -14,15 +14,32 @@
 
 """Tests for xla_saved_model._src.export.jax_model."""
 
+from collections.abc import Mapping
 import pathlib
+from typing import Any
+from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
+import jax
 import jax.numpy as jnp
+import numpy as np
 
+from xla_saved_model._src.core import test_utils
 from xla_saved_model._src.export import jax_model
 
 
-class JaxModelTest(absltest.TestCase):
+def _apply_fn(params, inputs):
+  return inputs * params['w']
+
+
+_BUNDLE = jax_model.ApplyFnBundle(apply_fn=_apply_fn)
+_AUTO_LAYOUT_BUNDLE = jax_model.ApplyFnBundle(
+    apply_fn=_apply_fn, enable_auto_layout=True
+)
+
+
+class JaxModelTest(parameterized.TestCase):
 
   def test_create_jax_model_with_bundle_and_params(self):
     bundle = jax_model.ApplyFnBundle(apply_fn=lambda p, x: x * p['w'])
@@ -105,6 +122,129 @@ class JaxModelTest(absltest.TestCase):
         weights_name='weights',
     )
     self.assertEmpty(result)
+
+  def test_auto_layout_is_disabled_by_default(self):
+    model = jax_model.JaxModel(
+        apply_fn_bundle=_BUNDLE, params={'w': jnp.array(2.0)}
+    )
+    bundle = model.apply_fn_bundles[jax_model.DEFAULT_METHOD_KEY]
+    self.assertFalse(bundle.enable_auto_layout)
+    self.assertFalse(model.auto_layout_on_compile_only_mesh)
+
+  def test_auto_layout_can_be_set_for_some_methods_only(self):
+    model = jax_model.JaxModel(
+        apply_fn_bundle={'prefill': _AUTO_LAYOUT_BUNDLE, 'generate': _BUNDLE},
+        params={'w': jnp.array(2.0)},
+    )
+    self.assertTrue(model.apply_fn_bundles['prefill'].enable_auto_layout)
+    self.assertFalse(model.apply_fn_bundles['generate'].enable_auto_layout)
+
+  def test_auto_layout_on_compile_only_mesh_with_jax_mesh(self):
+    # The test host has no TPU: the mesh is made of compile-only TPU devices.
+    mesh = jax.sharding.Mesh(
+        test_utils.get_topology_desc('glp=2x4', platform='tpu').devices, ('x',)
+    )
+    model = jax_model.JaxModel(
+        apply_fn_bundle=_AUTO_LAYOUT_BUNDLE,
+        params={'w': jnp.array(2.0)},
+        jax_mesh=mesh,
+        auto_layout_on_compile_only_mesh=True,
+    )
+    self.assertTrue(model.auto_layout_on_compile_only_mesh)
+
+  def test_auto_layout_on_compile_only_mesh_rejects_host_devices(self):
+    with self.assertRaisesRegex(
+        ValueError, 'requires a `jax_mesh` made of compile-only devices'
+    ):
+      jax_model.JaxModel(
+          apply_fn_bundle=_AUTO_LAYOUT_BUNDLE,
+          params={'w': jnp.array(2.0)},
+          jax_mesh=jax.sharding.Mesh(jax.devices()[:1], ('x',)),
+          auto_layout_on_compile_only_mesh=True,
+      )
+
+  def test_auto_layout_on_compile_only_mesh_rejects_an_empty_mesh(self):
+    with self.assertRaisesRegex(ValueError, 'requires a non-empty `jax_mesh`'):
+      jax_model.JaxModel(
+          apply_fn_bundle=_AUTO_LAYOUT_BUNDLE,
+          params={'w': jnp.array(2.0)},
+          jax_mesh=jax.sharding.Mesh(np.empty((), dtype=object), ()),
+          auto_layout_on_compile_only_mesh=True,
+      )
+
+  def test_auto_layout_on_compile_only_mesh_checks_all_backends(self):
+    mesh = jax.sharding.Mesh(jax.devices('cpu')[:1], ('x',))
+
+    # CPU devices are host devices even when CPU is not the default backend.
+    with mock.patch.object(jax, 'devices', autospec=True, return_value=[]):
+      with self.assertRaisesRegex(
+          ValueError, 'requires a `jax_mesh` made of compile-only devices'
+      ):
+        jax_model.JaxModel(
+            apply_fn_bundle=_AUTO_LAYOUT_BUNDLE,
+            params={'w': jnp.array(2.0)},
+            jax_mesh=mesh,
+            auto_layout_on_compile_only_mesh=True,
+        )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='compile_only_mesh_without_auto_layout',
+          options=dict(
+              apply_fn_bundle=_BUNDLE, auto_layout_on_compile_only_mesh=True
+          ),
+          error='requires a method with `ApplyFnBundle.enable_auto_layout`',
+      ),
+      dict(
+          testcase_name='compile_only_mesh_without_jax_mesh',
+          options=dict(auto_layout_on_compile_only_mesh=True),
+          error='compile_only_mesh` requires a non-empty `jax_mesh`',
+      ),
+      dict(
+          testcase_name='without_params',
+          options=dict(params=None),
+          error="requires `params`.*methods \\['serving_default'\\]",
+      ),
+      dict(
+          testcase_name='input_aliasing',
+          options=dict(
+              apply_fn_bundle={
+                  'prefill': _AUTO_LAYOUT_BUNDLE,
+                  'generate': jax_model.ApplyFnBundle(
+                      apply_fn=_apply_fn,
+                      use_input_aliasing=True,
+                      enable_auto_layout=True,
+                  ),
+              },
+          ),
+          error=(
+              'not supported together with `ApplyFnBundle.use_input_aliasing`,'
+              " which methods \\['generate'\\]"
+          ),
+      ),
+  )
+  def test_invalid_auto_layout_options_raise(
+      self, options: Mapping[str, Any], error: str
+  ):
+    kwargs: dict[str, Any] = {
+        'apply_fn_bundle': _AUTO_LAYOUT_BUNDLE,
+        'params': {'w': jnp.array(2.0)},
+        **options,
+    }
+    with self.assertRaisesRegex(ValueError, error):
+      jax_model.JaxModel(**kwargs)
+
+  def test_input_aliasing_is_allowed_on_methods_without_auto_layout(self):
+    model = jax_model.JaxModel(
+        apply_fn_bundle={
+            'prefill': _AUTO_LAYOUT_BUNDLE,
+            'generate': jax_model.ApplyFnBundle(
+                apply_fn=_apply_fn, use_input_aliasing=True
+            ),
+        },
+        params={'w': jnp.array(2.0)},
+    )
+    self.assertTrue(model.apply_fn_bundles['generate'].use_input_aliasing)
 
 
 if __name__ == '__main__':

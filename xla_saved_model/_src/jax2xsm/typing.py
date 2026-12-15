@@ -59,6 +59,14 @@ class ApplyFnBundle:
       must not depend on them. Dimension 0 of a selected input needs a concrete
       size, the same in all the functions exported for
       `input_polymorphic_shape_symbol_values`. None selects no input.
+    enable_auto_layout: If True, XLA chooses the layouts of the parameters of
+      `apply_fn` at export time, to speed up serving: `apply_fn` is compiled
+      with its parameters in `Layout.AUTO`, and exported with the layouts XLA
+      chose. Requires parameters, and is not supported together with
+      `use_input_aliasing`. The serving runtime loads a separate copy of a
+      parameter for each layout that the functions using it record, so methods
+      sharing parameters that end up with different layouts, for example
+      because only some of them set this, use more device memory.
   """
 
   apply_fn: ApplyFn
@@ -70,3 +78,4 @@ class ApplyFnBundle:
   jax_export_kwargs: Mapping[str, Any] = dataclasses.field(default_factory=dict)
   use_input_aliasing: bool = False
   upper_bound_inputs: Any | None = None
+  enable_auto_layout: bool = False
