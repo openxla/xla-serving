@@ -41,6 +41,8 @@
 #include "protos/grpc/prediction_log.pb.h"  // from @xla_serving
 #include "protos/grpc/prediction_service.pb.h"  // from @xla_serving
 #include "runtime/core/allocator.h"  // from @xla_serving
+#include "runtime/core/arena_h2d_transfer_executor.h"  // from @xla_serving
+#include "runtime/core/h2d_transfer_executor.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/pjrt_host_allocator.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
@@ -329,6 +331,13 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
     }
   }
 
+  std::shared_ptr<xla_serving::H2DTransferExecutorFactory>
+      h2d_transfer_executor_factory;
+  if (options.use_arena_h2d_transfer) {
+    h2d_transfer_executor_factory =
+        std::make_shared<xla_serving::ArenaH2DTransferExecutorFactory>();
+  }
+
   absl::flat_hash_map<std::string, std::shared_ptr<ModelEntry>> models;
   for (const auto& model_config : config.model_config_list().configs()) {
     const std::string& model_name = model_config.name();
@@ -370,6 +379,8 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
       create_options->use_allocator_for_d2h_dest =
           (pjrt_platform == "gpu" && options.gpu_use_pjrt_host_allocator);
     }
+    create_options->h2d_transfer_executor_factory =
+        h2d_transfer_executor_factory;
 
     // TODO: Support loading and warming up models concurrently.
     std::unique_ptr<xla_serving::Interpreter> interpreter;

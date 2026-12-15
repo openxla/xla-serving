@@ -138,6 +138,7 @@ cc_library(
         "@xla_serving//runtime/core:allocator",
         "@xla_serving//runtime/core:default_allocator",
         "@xla_serving//runtime/core:flat_signature",
+        "@xla_serving//runtime/core:h2d_transfer_executor",
         "@xla_serving//runtime/core:host_buffer",
         "@xla_serving//runtime/core:ifrt_loaded_variable_registry",
         "@xla_serving//runtime/core:stablehlo",

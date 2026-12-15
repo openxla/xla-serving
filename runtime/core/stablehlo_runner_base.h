@@ -91,6 +91,11 @@ struct StableHloRunnerOptions {
   absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices;
   // Optional ID for host callback dispatch in streaming execution.
   std::optional<int64_t> callback_id = std::nullopt;
+  // Optional non-owning factory for creating per-device-list
+  // `H2DTransferExecutor`s. Borrowed only during runner creation (`Init`). When
+  // null, inputs are transferred individually via the default path.
+  H2DTransferExecutorFactory* absl_nullable h2d_transfer_executor_factory =
+      nullptr;
   // Host memory allocator used for D2H output `HostBuffer` allocations.
   Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance();
 };
@@ -529,8 +534,6 @@ class StableHloRunnerBase {
       xla::ifrt::DeviceListRef assigned_device_list,
       absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices,
       ServingCoreSelector* absl_nullable serving_core_selector = nullptr,
-      std::unique_ptr<H2DTransferExecutorFactory>
-          h2d_transfer_executor_factory = nullptr,
       std::optional<int64_t> callback_id = std::nullopt,
       Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance());
 
@@ -546,7 +549,11 @@ class StableHloRunnerBase {
       absl::Span<const xla::ifrt::DType> input_dtypes) = 0;
 
   // Initializes the runner. This is called right after the constructor.
-  absl::Status Init(tsl::thread::ThreadPool* absl_nonnull thread_pool);
+  // `h2d_transfer_executor_factory` is borrowed only for the duration of
+  // `Init`.
+  absl::Status Init(tsl::thread::ThreadPool* absl_nonnull thread_pool,
+                    H2DTransferExecutorFactory* absl_nullable
+                        h2d_transfer_executor_factory = nullptr);
   // Returns true if the executable is portable.
   bool IsPortableExecutable() const;
 
@@ -595,7 +602,8 @@ class StableHloRunnerBase {
   // `device_list_to_resources_map_`.
   absl::Status CreateResourcesPerDeviceList(
       xla::ifrt::DeviceListRef device_list,
-      tsl::thread::ThreadPool* thread_pool);
+      tsl::thread::ThreadPool* thread_pool,
+      H2DTransferExecutorFactory* absl_nullable h2d_transfer_executor_factory);
   // Looks up the weights from the registry and returns the IFRT arrays for
   // them. When a weight is set to std::nullopt, it means the weight is unused
   // (i.e. does not needed to be passed to the StableHLO for execution). If
@@ -615,7 +623,6 @@ class StableHloRunnerBase {
   // propagated through Interpreter::Run.
   static std::atomic<uint32_t> launch_id_;
   ServingCoreSelector* absl_nullable serving_core_selector_;
-  std::unique_ptr<H2DTransferExecutorFactory> h2d_transfer_executor_factory_;
   // NOT OWNED.
   Allocator* const absl_nonnull allocator_;
   absl::flat_hash_map<xla::ifrt::DeviceListRef,

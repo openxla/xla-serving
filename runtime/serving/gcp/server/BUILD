@@ -265,6 +265,8 @@ XLA_SERVING_CALLBACK_GRPC_SERVER_JAX_DEPS = [
     "@abseil-cpp//absl/time",
     "@grpc//:grpc++",
     "@xla_serving//runtime/core:allocator",
+    "@xla_serving//runtime/core:arena_h2d_transfer_executor",
+    "@xla_serving//runtime/core:h2d_transfer_executor",
     "@xla_serving//runtime/core:host_buffer",
     "@xla_serving//runtime/core:pjrt_host_allocator",
     "@xla_serving//runtime/core:value",

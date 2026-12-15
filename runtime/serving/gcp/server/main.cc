@@ -114,6 +114,10 @@ ABSL_FLAG(size_t, tpu_premapped_buffer_size, 2 * (1ULL << 30),
 ABSL_FLAG(int, tpu_num_premapped_partitions_per_device, 1,
           "TPU only. Number of premapped partitions per device for the PjRt "
           "TPU client when --tpu_use_premapped_buffer is true.");
+ABSL_FLAG(bool, use_arena_h2d_transfer, false,
+          "If true, uses ArenaH2DTransferExecutor for host-to-device input "
+          "transfers on accelerator devices (TPU/GPU). Fails model loading on "
+          "unsupported platforms such as CPU.");
 
 void RunServer() {
   std::string server_address = absl::StrCat("[::]:", absl::GetFlag(FLAGS_port));
@@ -160,6 +164,7 @@ void RunServer() {
       absl::GetFlag(FLAGS_tpu_premapped_buffer_size);
   options.tpu_num_premapped_partitions_per_device =
       absl::GetFlag(FLAGS_tpu_num_premapped_partitions_per_device);
+  options.use_arena_h2d_transfer = absl::GetFlag(FLAGS_use_arena_h2d_transfer);
 
   LOG(INFO) << "Server address: " << server_address;
   absl::StatusOr<std::unique_ptr<xla_serving::serving::OrbaxCallbackGrpcServer>>

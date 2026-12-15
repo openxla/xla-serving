@@ -210,7 +210,7 @@ cc_test(
 cc_library(
     name = "h2d_transfer_executor",
     hdrs = ["h2d_transfer_executor.h"],
-    visibility = ["//visibility:private"],
+    visibility = [":core_users"],
     deps = [
         ":host_buffer",
         "@abseil-cpp//absl/status:statusor",
@@ -1186,7 +1186,7 @@ cc_library(
     name = "arena_h2d_transfer_executor",
     srcs = ["arena_h2d_transfer_executor.cc"],
     hdrs = ["arena_h2d_transfer_executor.h"],
-    visibility = ["@xla_serving//runtime:__subpackages__"],
+    visibility = [":core_users"],
     deps = [
         ":h2d_transfer_executor",
         ":host_buffer",
