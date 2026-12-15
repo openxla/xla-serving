@@ -266,6 +266,9 @@ class BatchResourceBase : public ResourceBase {
   // REQUIRES:
   // Caller should make sure size-of-input-task is greater than
   // open_batch_remaining_slot.
+  //
+  // If an error is returned, `*input_task_ptr` and `*output_tasks` are left
+  // unmodified.
   static absl::Status SplitInputTask(
       std::unique_ptr<BatchTask>* input_task_ptr, int open_batch_remaining_slot,
       int max_batch_size, tsl::thread::ThreadPool* thread_pool,
