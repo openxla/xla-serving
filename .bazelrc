@@ -131,6 +131,7 @@ build --force_pic
 # Required by Abseil and Tensorstore to prevent compilation errors
 # (e.g. InstantiateRawHashMap not found) and ensure correct ABI compatibility.
 build --cxxopt=-std=c++20
+build --host_cxxopt=-std=c++20
 build --cxxopt=-fsized-deallocation
 build --copt=-D_LIBCPP_ENABLE_CXX20_REMOVED_TYPE_TRAITS=1
 build --copt=-D_LIBCPP_ENABLE_CXX20_REMOVED_FEATURES=1
