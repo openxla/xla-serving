@@ -76,6 +76,10 @@ struct OrbaxCallbackGrpcServerOptions {
   // TPU only. Number of premapped partitions per device for the PjRt TPU client
   // when `tpu_use_premapped_buffer` is true.
   int tpu_num_premapped_partitions_per_device = 1;
+  // If true, uses `ArenaH2DTransferExecutor` for host-to-device input
+  // transfers on accelerator devices (TPU/GPU). Fails model loading on
+  // unsupported platforms such as CPU.
+  bool use_arena_h2d_transfer = false;
 };
 
 class OrbaxCallbackGrpcServer final

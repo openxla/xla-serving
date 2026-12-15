@@ -23,6 +23,7 @@
 #include "protos/manifest.pb.h"  // from @xla_serving
 #include "runtime/core/allocator.h"  // from @xla_serving
 #include "runtime/core/default_allocator.h"  // from @xla_serving
+#include "runtime/core/h2d_transfer_executor.h"  // from @xla_serving
 #include "runtime/core/stablehlo_optimizer.h"  // from @xla_serving
 #include "runtime/libs/ifrt/persistent_compilation_cache/ifrt_persistent_compilation_cache.h"  // from @xla_serving
 #include "runtime/libs/ifrt/serving_core_selector/serving_core_selector.h"  // from @xla_serving
@@ -93,6 +94,13 @@ struct InterpreterCreateOptions {
   // Core selector for balancing serving load for IFRT portable executables. If
   // nullptr, LB-policy-based core selection is disabled.
   ServingCoreSelector* absl_nullable serving_core_selector = nullptr;
+
+  // Optional factory used to create per-device-list `H2DTransferExecutor`s for
+  // model execution kernels (both JIT and AOT). Skipped for on-host CPU
+  // sub-functions. When null, inputs use the default per-tensor transfer path.
+  // May be shared across pipelines and models, so `Create` must be thread-safe.
+  std::shared_ptr<H2DTransferExecutorFactory> h2d_transfer_executor_factory =
+      nullptr;
 
   // AOT Flag. If true, allows falling back to JIT compilation if the AOT
   // artifact is missing or the hardware topology mismatches. By default,
