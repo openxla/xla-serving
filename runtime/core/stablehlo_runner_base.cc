@@ -1003,7 +1003,8 @@ StableHloRunnerBase::DataConverter::ConvertInput(
 
   if (h2d_transfer_executor_ != nullptr) {
     arena_cell_->IncrementBy(1);
-    return h2d_transfer_executor_->ExecuteTransfer(inputs, shardings_span);
+    return h2d_transfer_executor_->ExecuteTransfer(inputs, shardings_span,
+                                                   /*static_shapes=*/{});
   }
 
   default_cell_->IncrementBy(1);
