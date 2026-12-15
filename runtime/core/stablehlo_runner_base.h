@@ -615,7 +615,7 @@ class StableHloRunnerBase {
   // their own `HostBuffer` references until transfer completion).
   absl::StatusOr<EnqueuedExecution> EnqueueExecution(
       absl::Span<const xla_serving::Value> inputs,
-      std::vector<xla::ifrt::ArrayRef> output_arrays,
+      std::vector<xla::ifrt::ArrayRef> output_arrays, bool fill_status,
       const RunContext& run_context);
 
   // Creates and initializes the `ResourcesPerDeviceList` for the given

@@ -127,6 +127,7 @@ cc_library(
     visibility = ["@xla_serving//runtime/kernel/batching:__pkg__"],
     deps = [
         ":context",
+        "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/log",
         "@abseil-cpp//absl/log:check",
