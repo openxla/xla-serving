@@ -757,7 +757,7 @@ struct DLPackHostBuffer {
           auto* t =
               reinterpret_cast<MT*>(PyCapsule_GetPointer(obj, CapsuleName()));
           if (t && t->deleter) {
-            InvokeDeleter(t);
+            t->deleter(t);
           } else {
             PyErr_Clear();
           }
@@ -768,10 +768,6 @@ struct DLPackHostBuffer {
   explicit DLPackHostBuffer(const xla_serving::HostBuffer& host_buffer)
       // Copy the host buffer to avoid lifetime issues.
       : hb(host_buffer) {}
-
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI static void InvokeDeleter(MT* dlmt) {
-    dlmt->deleter(dlmt);
-  }
 
   static void Deleter(MT* dlmt) {
     if (dlmt) {
