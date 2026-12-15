@@ -1137,7 +1137,6 @@ StableHloRunnerBase::StableHloRunnerBase(
     xla::ifrt::DeviceListRef assigned_device_list,
     absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices,
     ServingCoreSelector* absl_nullable serving_core_selector,
-    std::unique_ptr<H2DTransferExecutorFactory> h2d_transfer_executor_factory,
     std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator)
     : model_io_metadata_(std::move(model_io_metadata)),
       default_output_placements_(
@@ -1149,11 +1148,11 @@ StableHloRunnerBase::StableHloRunnerBase(
       ifrt_loaded_variable_registry_(*ifrt_loaded_variable_registry),
       weights_(std::move(weights)),
       serving_core_selector_(serving_core_selector),
-      h2d_transfer_executor_factory_(std::move(h2d_transfer_executor_factory)),
       allocator_(allocator) {}
 
 absl::Status StableHloRunnerBase::Init(
-    tsl::thread::ThreadPool* absl_nonnull thread_pool) {
+    tsl::thread::ThreadPool* absl_nonnull thread_pool,
+    H2DTransferExecutorFactory* absl_nullable h2d_transfer_executor_factory) {
   if (IsPortableExecutable()) {
     for (size_t i = 0; i < ifrt_client_->addressable_device_count(); ++i) {
       TF_ASSIGN_OR_RETURN(xla::ifrt::Device * device,
@@ -1161,23 +1160,24 @@ absl::Status StableHloRunnerBase::Init(
       TF_ASSIGN_OR_RETURN(xla::ifrt::DeviceListRef device_list,
                           ifrt_client_->MakeDeviceList({device}));
       // Create resources for all devices.
-      TF_RETURN_IF_ERROR(
-          CreateResourcesPerDeviceList(device_list, thread_pool));
+      TF_RETURN_IF_ERROR(CreateResourcesPerDeviceList(
+          device_list, thread_pool, h2d_transfer_executor_factory));
     }
   } else {
-    TF_RETURN_IF_ERROR(
-        CreateResourcesPerDeviceList(assigned_device_list_, thread_pool));
+    TF_RETURN_IF_ERROR(CreateResourcesPerDeviceList(
+        assigned_device_list_, thread_pool, h2d_transfer_executor_factory));
   }
   return absl::OkStatus();
 }
 
 absl::Status StableHloRunnerBase::CreateResourcesPerDeviceList(
     xla::ifrt::DeviceListRef device_list,
-    tsl::thread::ThreadPool* thread_pool) {
+    tsl::thread::ThreadPool* thread_pool,
+    H2DTransferExecutorFactory* absl_nullable h2d_transfer_executor_factory) {
   std::unique_ptr<H2DTransferExecutor> h2d_transfer_executor;
-  if (h2d_transfer_executor_factory_ != nullptr) {
+  if (h2d_transfer_executor_factory != nullptr) {
     TF_ASSIGN_OR_RETURN(h2d_transfer_executor,
-                        h2d_transfer_executor_factory_->Create(
+                        h2d_transfer_executor_factory->Create(
                             ifrt_client_.get(), device_list, thread_pool));
   }
   device_list_to_resources_map_[device_list] =

@@ -642,7 +642,7 @@ TEST_P(StableHloRunnerExecuteTest, Execute) {
           &ifrt_loaded_variable_registry, {},
           /*compilation_environment_proto=*/nullptr, thread_pool.get(),
           /*optimizer=*/nullptr, params.assigned_devices,
-          /*serving_core_selector=*/nullptr, std::move(h2d_factory)));
+          /*serving_core_selector=*/nullptr, h2d_factory.get()));
 
   TF_ASSERT_OK_AND_ASSIGN(
       std::vector<xla::ifrt::Device*> assigned_ifrt_devices,
@@ -1217,7 +1217,7 @@ TEST_P(StableHloRunnerWithCoreSelectionTest, CoreSelection) {
           /*compilation_environment_proto=*/nullptr, thread_pool.get(),
           /*optimizer=*/nullptr, assigned_devices,
           /*serving_core_selector=*/serving_core_selector.get(),
-          std::move(h2d_factory)));
+          h2d_factory.get()));
   const auto input_data = {
       AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0}, xla::ifrt::Shape({2, 2})),
       AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,
@@ -1339,7 +1339,7 @@ TEST_P(StableHloRunnerConcurrentExecuteTest, ConcurrentRuns) {
           &ifrt_loaded_variable_registry, {},
           /*compilation_environment_proto=*/nullptr, thread_pool.get(),
           /*optimizer=*/nullptr, assigned_devices,
-          /*serving_core_selector=*/nullptr, std::move(h2d_factory)));
+          /*serving_core_selector=*/nullptr, h2d_factory.get()));
 
   auto [promise1, future1] = tsl::MakePromise<>();
 
@@ -1436,6 +1436,7 @@ TEST(StableHloRunnerTest, ArenaTransferFailure) {
   auto thread_pool = std::make_unique<tsl::thread::ThreadPool>(
       tsl::Env::Default(), tsl::ThreadOptions(), "IfrtWorkerThreadPool", 16);
 
+  MockErrorH2DTransferExecutorFactory error_h2d_factory;
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<StableHloRunner> runner,
       StableHloRunner::Create(
@@ -1445,8 +1446,7 @@ TEST(StableHloRunnerTest, ArenaTransferFailure) {
           &ifrt_loaded_variable_registry, {},
           /*compilation_environment_proto=*/nullptr, thread_pool.get(),
           /*optimizer=*/nullptr, assigned_devices,
-          /*serving_core_selector=*/nullptr,
-          std::make_unique<MockErrorH2DTransferExecutorFactory>()));
+          /*serving_core_selector=*/nullptr, &error_h2d_factory));
 
   const auto input_data = {
       AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0}, xla::ifrt::Shape({2, 2})),

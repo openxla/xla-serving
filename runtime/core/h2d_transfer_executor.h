@@ -53,6 +53,10 @@ class H2DTransferExecutor {
 };
 
 // Factory interface for creating an `H2DTransferExecutor`.
+//
+// NOTE: A single factory instance may be shared across multiple runners and
+// pipelines, so `Create` may be called concurrently (for example during
+// parallel pipeline loading) and must be thread-safe.
 class H2DTransferExecutorFactory {
  public:
   virtual ~H2DTransferExecutorFactory() = default;
