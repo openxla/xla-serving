@@ -313,8 +313,11 @@ std::vector<xla::nb_numpy_ndarray> ModelRunner::Signature::Run(
   auto [positional_inputs, keyword_inputs] =
       ConvertArgsKwargsToInputs(args, kwargs, *input_type);
 
-  absl::StatusOr<std::vector<xla_serving::Value>> outputs = interpreter_->Run(
-      pipeline_name_, positional_inputs, keyword_inputs, run_options);
+  absl::StatusOr<std::vector<xla_serving::Value>> outputs = [&] {
+    nb::gil_scoped_release release;
+    return interpreter_->Run(pipeline_name_, positional_inputs, keyword_inputs,
+                             run_options);
+  }();
   ThrowIfError(outputs.status(), "Failed to run the model");
   std::vector<xla_serving::Value> output_values = *std::move(outputs);
   auto output_type = interpreter_->GetModelOutputDataType(pipeline_name_);
@@ -342,9 +345,11 @@ ModelRunner::Signature::RunWithMapReturn(nb::args args, nb::kwargs kwargs) {
   ThrowIfError(input_type.status(), "Failed to get model input data type");
   auto [positional_inputs, keyword_inputs] =
       ConvertArgsKwargsToInputs(args, kwargs, *input_type);
-  absl::StatusOr<absl::flat_hash_map<std::string, xla_serving::Value>> outputs =
-      interpreter_->RunWithMapReturn(pipeline_name_, positional_inputs,
-                                     keyword_inputs, run_options);
+  absl::StatusOr<absl::flat_hash_map<std::string, xla_serving::Value>> outputs = [&] {
+    nb::gil_scoped_release release;
+    return interpreter_->RunWithMapReturn(pipeline_name_, positional_inputs,
+                                          keyword_inputs, run_options);
+  }();
   ThrowIfError(outputs.status(), "Failed to run the model");
   absl::flat_hash_map<std::string, xla_serving::Value> output_values =
       *std::move(outputs);
