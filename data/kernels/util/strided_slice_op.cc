@@ -68,9 +68,9 @@ struct StridedSliceSparseSpec {
   const xla_serving::HostBuffer* begin_tensor;
   const xla_serving::HostBuffer* end_tensor;
   const xla_serving::HostBuffer& strides_tensor;
-  const int32_t begin_mask, end_mask;
-  int32_t ellipsis_mask;
-  const int32_t new_axis_mask, shrink_axis_mask;
+  const uint32_t begin_mask, end_mask;
+  uint32_t ellipsis_mask;
+  const uint32_t new_axis_mask, shrink_axis_mask;
 };
 
 // Dense slicing specification
@@ -80,8 +80,8 @@ struct StridedSliceSparseSpec {
 // sparse had 3 length tensors.
 struct StridedSliceDenseSpec {
   const int64_t dims;
-  int32_t begin_mask;
-  int32_t end_mask;
+  absl::InlinedVector<bool, 32> begin_mask;
+  absl::InlinedVector<bool, 32> end_mask;
   bool begin_valid;
   bool end_valid;
   absl::InlinedVector<int64_t, 4UL>& begin;
@@ -104,7 +104,7 @@ struct StridedSliceDenseSpec {
   // should be shrunk. For example, if foo.shape = (10,10,10,10)
   // foo[3, ..., 5] has sparse_shrink_axis_mask of 0x5 and
   // dense_shrink_axis_mask of 0x9, yielding a final shape (10,10).
-  int32_t shrink_axis_mask;
+  absl::InlinedVector<bool, 32> shrink_axis_mask;
 };
 
 }  // namespace
@@ -131,9 +131,9 @@ static absl::Status BuildDenseSpec(const StridedSliceSparseSpec& sparse,
   dense->strides.resize(dense->dims);
   dense->input_shape_gather_indices_sparse.resize(dense->dims);
   // What indices to get the final shape from.
-  dense->begin_mask = 0;
-  dense->end_mask = 0;
-  dense->shrink_axis_mask = 0;
+  dense->begin_mask.assign(dense->dims, false);
+  dense->end_mask.assign(dense->dims, false);
+  dense->shrink_axis_mask.assign(dense->dims, false);
   {
     int full_index = 0;
 
@@ -149,7 +149,8 @@ static absl::Status BuildDenseSpec(const StridedSliceSparseSpec& sparse,
                                   : nullptr;
 
     for (int i = 0; i < sparse.dims; i++) {
-      if ((1 << i) & sparse.ellipsis_mask) {
+      const uint32_t bit = uint32_t{1} << i;
+      if ((bit & sparse.ellipsis_mask) != 0) {
         // Expand the ellipsis into the appropriate indices
         // NOTE: this only works because we guaranteed one ellipsis
         int32_t next_index = std::min(dense->dims - (sparse.dims - i) + 1 +
@@ -159,13 +160,13 @@ static absl::Status BuildDenseSpec(const StridedSliceSparseSpec& sparse,
           // new_axis' aren't real axis so you have to skip
           dense->begin[full_index] = dense->end[full_index] = 0;
           dense->strides[full_index] = 1;
-          dense->begin_mask |= (1 << full_index);
-          dense->end_mask |= (1 << full_index);
+          dense->begin_mask[full_index] = true;
+          dense->end_mask[full_index] = true;
           dense->final_shape_gather_indices.push_back(full_index);
           dense->final_shape_gather_indices_sparse.push_back(-1);
           dense->input_shape_gather_indices_sparse[full_index] = i;
         }
-      } else if ((1 << i) & sparse.new_axis_mask) {
+      } else if ((bit & sparse.new_axis_mask) != 0) {
         dense->final_shape_gather_indices.push_back(kNewAxis);
         dense->final_shape_gather_indices_sparse.push_back(-1);
       } else {
@@ -188,19 +189,19 @@ static absl::Status BuildDenseSpec(const StridedSliceSparseSpec& sparse,
         }
         dense->strides[full_index] =
             internal::SubtleMustCopy<T>(strides_flat[i]);
-        if (sparse.begin_mask & (1 << i)) {
-          dense->begin_mask |= (1 << full_index);
+        if ((sparse.begin_mask & bit) != 0) {
+          dense->begin_mask[full_index] = true;
         }
-        if (sparse.end_mask & (1 << i)) {
-          dense->end_mask |= (1 << full_index);
+        if ((sparse.end_mask & bit) != 0) {
+          dense->end_mask[full_index] = true;
         }
         // If shrink, record where to get the dimensionality from (i.e.
         // new_axis creates a fake 1 size dimension. Also remember shrink
         // axis (now in dense form) so we can ignore dense->end below.
-        if (sparse.shrink_axis_mask & (1 << i)) {
+        if ((sparse.shrink_axis_mask & bit) != 0) {
           dense->final_shape_gather_indices.push_back(kShrinkAxis);
           dense->final_shape_gather_indices_sparse.push_back(-1);
-          dense->shrink_axis_mask |= (1 << full_index);
+          dense->shrink_axis_mask[full_index] = true;
         } else {
           dense->final_shape_gather_indices.push_back(full_index);
           // Remember that where in the sparse shape the dense dim comes
@@ -226,18 +227,18 @@ absl::Status ValidateStridedSliceOp(
     absl::InlinedVector<int64_t, 4UL>* end,
     absl::InlinedVector<int64_t, 4UL>* strides,
     StridedSliceShapeSpec* shape_spec) {
-  const bool begin_is_wrong =
-      begin_tensor != nullptr &&
-      !(ShapeUtils::IsVector(begin_tensor->shape()) &&
-        begin_tensor->shape().num_elements() ==
-            strides_tensor.shape().num_elements() &&
-        begin_tensor->shape().num_elements() < 32 /* using 32 bit masks */);
+  const bool strides_is_wrong =
+      !(ShapeUtils::IsVector(strides_tensor.shape()) &&
+        strides_tensor.shape().num_elements() < 32 /* using 32 bit masks */);
+  const bool begin_is_wrong = begin_tensor != nullptr &&
+                              !(ShapeUtils::IsVector(begin_tensor->shape()) &&
+                                begin_tensor->shape().num_elements() ==
+                                    strides_tensor.shape().num_elements());
   const bool end_is_wrong =
       end_tensor != nullptr && !(ShapeUtils::IsVector(end_tensor->shape()) &&
                                  end_tensor->shape().num_elements() ==
                                      strides_tensor.shape().num_elements());
-  if (begin_is_wrong || end_is_wrong ||
-      !ShapeUtils::IsVector(strides_tensor.shape())) {
+  if (strides_is_wrong || begin_is_wrong || end_is_wrong) {
     if (begin_tensor != nullptr && end_tensor != nullptr) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Expected begin, end, and strides to be 1D equal size tensors, ",
@@ -274,7 +275,8 @@ absl::Status ValidateStridedSliceOp(
 
   // Use bit compares to ensure ellipsis_mask is 0 or a power of 2
   // i.e. there exists only no more than one ellipsis
-  if (ellipsis_mask && ((ellipsis_mask & (ellipsis_mask - 1)) != 0)) {
+  const uint32_t u_ellipsis_mask = static_cast<uint32_t>(ellipsis_mask);
+  if (u_ellipsis_mask && ((u_ellipsis_mask & (u_ellipsis_mask - 1)) != 0)) {
     return absl::InvalidArgumentError(
         "Multiple ellipses in slice spec not allowed");
   }
@@ -282,36 +284,40 @@ absl::Status ValidateStridedSliceOp(
   // Step 1: Account for ellipsis and new axis
   bool ellipsis_seen = false;
 
-  StridedSliceSparseSpec sparse_spec = {strides_tensor.shape().num_elements(),
-                                        0,
-                                        begin_tensor,
-                                        end_tensor,
-                                        strides_tensor,
-                                        begin_mask_spec,
-                                        end_mask_spec,
-                                        ellipsis_mask,
-                                        new_axis_mask,
-                                        shrink_axis_mask};
+  StridedSliceSparseSpec sparse_spec = {
+      strides_tensor.shape().num_elements(),
+      0,
+      begin_tensor,
+      end_tensor,
+      strides_tensor,
+      static_cast<uint32_t>(begin_mask_spec),
+      static_cast<uint32_t>(end_mask_spec),
+      u_ellipsis_mask,
+      static_cast<uint32_t>(new_axis_mask),
+      static_cast<uint32_t>(shrink_axis_mask)};
 
   for (int32_t i = 0; i < sparse_spec.dims; i++) {
-    if (ellipsis_seen && ((1 << i) & new_axis_mask) != 0) {
+    const uint32_t bit = uint32_t{1} << i;
+    if (ellipsis_seen && (bit & sparse_spec.new_axis_mask) != 0) {
       sparse_spec.num_add_axis_after_ellipsis++;
     }
-    if ((1 << i) & ellipsis_mask) {
+    if ((bit & sparse_spec.ellipsis_mask) != 0) {
       ellipsis_seen = true;
     }
   }
-  // If no ellipsis insert one at the end
+  // If no ellipsis insert one at the end. `sparse_spec.dims < 32`, so bit 31
+  // holds a trailing implicit ellipsis without UB or reading past the input
+  // tensors in `BuildDenseSpec`.
   if (!ellipsis_seen) {
-    sparse_spec.ellipsis_mask |= (1 << sparse_spec.dims);
+    sparse_spec.ellipsis_mask |= (uint32_t{1} << sparse_spec.dims);
     sparse_spec.dims++;  // this affects loop iteration below
   }
 
   // Step 2: Make a sparse spec into a full index spec
   StridedSliceDenseSpec dense_spec = {
       static_cast<int64_t>(input_shape.dims().size()),
-      0 /* begin_mask */,
-      0 /* end_mask */,
+      {} /* begin_mask */,
+      {} /* end_mask */,
       false /* begin_valid */,
       false /* end_valid */,
       *begin,
@@ -344,7 +350,7 @@ absl::Status ValidateStridedSliceOp(
       return absl::InvalidArgumentError(
           absl::StrCat("strides[", i, "] must be non-zero"));
     }
-    bool shrink_i = (dense_spec.shrink_axis_mask & (1 << i));
+    bool shrink_i = dense_spec.shrink_axis_mask[i];
     if (!dim_i_opt.has_value()) {
       RETURN_IF_ERROR(
           AddDimWithStatus(&processing_dims, shrink_i ? api::Dim::Static(1)
@@ -353,8 +359,8 @@ absl::Status ValidateStridedSliceOp(
     }
     const int64_t dim_i = *dim_i_opt;
 
-    const std::array<int64_t, 2> masks = {
-        {dense_spec.begin_mask & (1 << i), dense_spec.end_mask & (1 << i)}};
+    const std::array<bool, 2> masks = {
+        {dense_spec.begin_mask[i], dense_spec.end_mask[i]}};
     const std::array<int64_t, 2> valid_range = {
         {stride_i > 0 ? 0 : -1, stride_i > 0 ? dim_i : dim_i - 1}};
 
@@ -376,7 +382,7 @@ absl::Status ValidateStridedSliceOp(
     (*is_simple_slice) &= stride_i == 1;
 
     const bool begin_and_end_masked =
-        (dense_spec.begin_mask & (1 << i)) && (dense_spec.end_mask & (1 << i));
+        dense_spec.begin_mask[i] && dense_spec.end_mask[i];
     if (dense_spec.begin_valid && dense_spec.end_valid) {
       if (shrink_i) {
         int64_t x_fwd = begin_i < 0 ? dim_i + begin_i : begin_i;
@@ -443,15 +449,30 @@ absl::Status ValidateStridedSliceOp(
   // Step 4: Compute the final shape
   api::PartialShape::Dimensions final_dims;
   if (shape_spec != nullptr) {
+    if (dense_spec.dims > 32) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Too many dimensions for 32-bit strided slice mask: ",
+                       dense_spec.dims));
+    }
     shape_spec->output_to_sparse_mapping.clear();
     shape_spec->output_to_processing_mapping.clear();
     shape_spec->processing_to_sparse_mapping.assign(
         dense_spec.input_shape_gather_indices_sparse.begin(),
         dense_spec.input_shape_gather_indices_sparse.end());
 
-    shape_spec->begin_dense_mask = dense_spec.begin_mask;
-    shape_spec->end_dense_mask = dense_spec.end_mask;
-    shape_spec->shrink_axis_dense_mask = dense_spec.shrink_axis_mask;
+    uint32_t begin_dense_mask = 0;
+    uint32_t end_dense_mask = 0;
+    uint32_t shrink_axis_dense_mask = 0;
+    for (int64_t i = 0; i < dense_spec.dims; ++i) {
+      const uint32_t bit = uint32_t{1} << i;
+      if (dense_spec.begin_mask[i]) begin_dense_mask |= bit;
+      if (dense_spec.end_mask[i]) end_dense_mask |= bit;
+      if (dense_spec.shrink_axis_mask[i]) shrink_axis_dense_mask |= bit;
+    }
+    shape_spec->begin_dense_mask = static_cast<int32_t>(begin_dense_mask);
+    shape_spec->end_dense_mask = static_cast<int32_t>(end_dense_mask);
+    shape_spec->shrink_axis_dense_mask =
+        static_cast<int32_t>(shrink_axis_dense_mask);
   }
 
   for (int64_t dense_dim = 0;

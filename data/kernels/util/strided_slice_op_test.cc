@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <ostream>
 #include <tuple>
 #include <utility>
@@ -872,6 +873,288 @@ TEST(ValidateStridedSliceOpTest, TooManyDimensionsFails) {
           &end, &strides),
       absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
                              "Too many dimensions in tensor"));
+}
+
+TEST(ValidateStridedSliceOpTest, RejectsOversizedStridesWithNullBegin) {
+  xla_serving::HostBuffer strides_tensor =
+      AsTensor<int32_t>(std::vector<int32_t>(32, 1));
+  xla::ifrt::Shape input_shape(std::vector<int64_t>(32, 2));
+
+  xla::ifrt::Shape processing_shape({}), final_shape({});
+  bool is_identity, is_simple_slice, slice_dim0;
+  IntVector begin, end, strides;
+
+  EXPECT_THAT(
+      ValidateStridedSliceOp(
+          /*begin_tensor=*/nullptr, /*end_tensor=*/nullptr, strides_tensor,
+          input_shape, /*begin_mask_spec=*/0, /*end_mask_spec=*/0,
+          /*ellipsis_mask=*/0, /*new_axis_mask=*/0, /*shrink_axis_mask=*/0,
+          &processing_shape, &final_shape, &is_identity, &is_simple_slice,
+          &slice_dim0, &begin, &end, &strides),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          ::testing::ContainsRegex("Expected .* equal size tensors")));
+}
+
+TEST(ValidateStridedSliceOpTest, Allows31SparseDimsWithoutEllipsis) {
+  xla_serving::HostBuffer begin_tensor = AsTensor<int32_t>(std::vector<int32_t>(31, 0));
+  xla_serving::HostBuffer end_tensor = AsTensor<int32_t>(std::vector<int32_t>(31, 1));
+  xla_serving::HostBuffer strides_tensor =
+      AsTensor<int32_t>(std::vector<int32_t>(31, 1));
+  xla::ifrt::Shape rank31_shape(std::vector<int64_t>(31, 2));
+
+  xla::ifrt::Shape processing_shape({}), final_shape({});
+  bool is_identity, is_simple_slice, slice_dim0;
+  IntVector begin, end, strides;
+  StridedSliceShapeSpec shape_spec;
+
+  EXPECT_OK(ValidateStridedSliceOp(
+      &begin_tensor, &end_tensor, strides_tensor, rank31_shape,
+      /*begin_mask_spec=*/0, /*end_mask_spec=*/0, /*ellipsis_mask=*/0,
+      /*new_axis_mask=*/0, /*shrink_axis_mask=*/0, &processing_shape,
+      &final_shape, &is_identity, &is_simple_slice, &slice_dim0, &begin, &end,
+      &strides, &shape_spec));
+  EXPECT_EQ(final_shape, xla::ifrt::Shape(std::vector<int64_t>(31, 1)));
+  EXPECT_EQ(shape_spec.begin_dense_mask, 0);
+  EXPECT_EQ(shape_spec.end_dense_mask, 0);
+  EXPECT_EQ(shape_spec.shrink_axis_dense_mask, 0);
+
+  // With a leading new_axis, the implicit ellipsis at sparse index 31 expands
+  // the 31st input dimension (index 30).
+  EXPECT_OK(ValidateStridedSliceOp(
+      &begin_tensor, &end_tensor, strides_tensor, rank31_shape,
+      /*begin_mask_spec=*/0, /*end_mask_spec=*/0, /*ellipsis_mask=*/0,
+      /*new_axis_mask=*/1, /*shrink_axis_mask=*/0, &processing_shape,
+      &final_shape, &is_identity, &is_simple_slice, &slice_dim0, &begin, &end,
+      &strides, &shape_spec));
+  ASSERT_EQ(final_shape.dims().size(), 32);
+  EXPECT_EQ(final_shape.dims()[0], 1);
+  EXPECT_EQ(final_shape.dims()[30], 1);
+  EXPECT_EQ(final_shape.dims()[31], 2);
+  EXPECT_EQ(shape_spec.begin_dense_mask, 1 << 30);
+  EXPECT_EQ(shape_spec.end_dense_mask, 1 << 30);
+  EXPECT_EQ(shape_spec.shrink_axis_dense_mask, 0);
+  EXPECT_EQ(shape_spec.processing_to_sparse_mapping[30], 31);
+
+  // On a rank-32 input without shape_spec, the implicit ellipsis expands dim 31
+  // without reading past the 31-element input tensors.
+  xla::ifrt::Shape rank32_shape(std::vector<int64_t>(32, 2));
+  EXPECT_OK(ValidateStridedSliceOp(
+      &begin_tensor, &end_tensor, strides_tensor, rank32_shape,
+      /*begin_mask_spec=*/0, /*end_mask_spec=*/0, /*ellipsis_mask=*/0,
+      /*new_axis_mask=*/0, /*shrink_axis_mask=*/0, &processing_shape,
+      &final_shape, &is_identity, &is_simple_slice, &slice_dim0, &begin, &end,
+      &strides));
+  ASSERT_EQ(final_shape.dims().size(), 32);
+  EXPECT_EQ(begin[31], 0);
+  EXPECT_EQ(end[31], 2);
+  EXPECT_EQ(final_shape.dims()[31], 2);
+
+  // Accepted boundary directly below 32 when begin/end are null.
+  EXPECT_OK(ValidateStridedSliceOp(
+      /*begin_tensor=*/nullptr, /*end_tensor=*/nullptr, strides_tensor,
+      rank31_shape, /*begin_mask_spec=*/std::numeric_limits<int32_t>::max(),
+      /*end_mask_spec=*/std::numeric_limits<int32_t>::max(),
+      /*ellipsis_mask=*/0, /*new_axis_mask=*/0, /*shrink_axis_mask=*/0,
+      &processing_shape, &final_shape, &is_identity, &is_simple_slice,
+      &slice_dim0, &begin, &end, &strides));
+  EXPECT_EQ(final_shape, rank31_shape);
+}
+
+TEST(ValidateStridedSliceOpTest, Allows31SparseDimsWithHighBitEllipsis) {
+  xla_serving::HostBuffer begin_tensor = AsTensor<int32_t>(std::vector<int32_t>(31, 0));
+  xla_serving::HostBuffer end_tensor = AsTensor<int32_t>(std::vector<int32_t>(31, 1));
+  xla_serving::HostBuffer strides_tensor =
+      AsTensor<int32_t>(std::vector<int32_t>(31, 1));
+  xla::ifrt::Shape rank31_shape(std::vector<int64_t>(31, 2));
+
+  xla::ifrt::Shape processing_shape({}), final_shape({});
+  bool is_identity, is_simple_slice, slice_dim0;
+  IntVector begin, end, strides;
+  StridedSliceShapeSpec shape_spec;
+
+  // Explicit ellipsis at bit 30.
+  EXPECT_OK(ValidateStridedSliceOp(
+      &begin_tensor, &end_tensor, strides_tensor, rank31_shape,
+      /*begin_mask_spec=*/0, /*end_mask_spec=*/0, /*ellipsis_mask=*/1 << 30,
+      /*new_axis_mask=*/0, /*shrink_axis_mask=*/0, &processing_shape,
+      &final_shape, &is_identity, &is_simple_slice, &slice_dim0, &begin, &end,
+      &strides, &shape_spec));
+  EXPECT_EQ(final_shape.dims()[30], 2);
+  EXPECT_EQ(shape_spec.begin_dense_mask, 1 << 30);
+  EXPECT_EQ(shape_spec.end_dense_mask, 1 << 30);
+
+  // Sign-bit-only ellipsis_mask (INT32_MIN) exercises the unsigned power-of-two
+  // check without signed underflow on INT32_MIN - 1.
+  EXPECT_OK(ValidateStridedSliceOp(
+      &begin_tensor, &end_tensor, strides_tensor, rank31_shape,
+      /*begin_mask_spec=*/0, /*end_mask_spec=*/0,
+      /*ellipsis_mask=*/std::numeric_limits<int32_t>::min(),
+      /*new_axis_mask=*/0, /*shrink_axis_mask=*/0, &processing_shape,
+      &final_shape, &is_identity, &is_simple_slice, &slice_dim0, &begin, &end,
+      &strides, &shape_spec));
+  EXPECT_EQ(final_shape, xla::ifrt::Shape(std::vector<int64_t>(31, 1)));
+
+  EXPECT_THAT(
+      ValidateStridedSliceOp(
+          &begin_tensor, &end_tensor, strides_tensor, rank31_shape,
+          /*begin_mask_spec=*/0, /*end_mask_spec=*/0, /*ellipsis_mask=*/-1,
+          /*new_axis_mask=*/0, /*shrink_axis_mask=*/0, &processing_shape,
+          &final_shape, &is_identity, &is_simple_slice, &slice_dim0, &begin,
+          &end, &strides),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             "Multiple ellipses in slice spec not allowed"));
+}
+
+TEST(ValidateStridedSliceOpTest, PacksDenseMasksIntoShapeSpec) {
+  xla_serving::HostBuffer begin_tensor = AsTensor<int32_t>({1, 0, 0, 2, 3});
+  xla_serving::HostBuffer end_tensor = AsTensor<int32_t>({8, 0, 0, 7, 0});
+  xla_serving::HostBuffer strides_tensor = AsTensor<int32_t>({1, 1, 1, 1, 1});
+  xla::ifrt::Shape input_shape = AsTensorShape({10, 10, 10, 10, 10});
+
+  xla::ifrt::Shape processing_shape({}), final_shape({});
+  bool is_identity, is_simple_slice, slice_dim0;
+  IntVector begin, end, strides;
+  StridedSliceShapeSpec shape_spec;
+
+  // Sparse 0 -> dense 0 (begin_mask), sparse 1 -> ellipsis (dense 1, 2),
+  // sparse 2 -> new_axis, sparse 3 -> dense 3 (end_mask),
+  // sparse 4 -> dense 4 (shrink_axis_mask).
+  EXPECT_OK(ValidateStridedSliceOp(
+      &begin_tensor, &end_tensor, strides_tensor, input_shape,
+      /*begin_mask_spec=*/0x1, /*end_mask_spec=*/0x8, /*ellipsis_mask=*/0x2,
+      /*new_axis_mask=*/0x4, /*shrink_axis_mask=*/0x10, &processing_shape,
+      &final_shape, &is_identity, &is_simple_slice, &slice_dim0, &begin, &end,
+      &strides, &shape_spec));
+  EXPECT_EQ(shape_spec.begin_dense_mask, 0x7);
+  EXPECT_EQ(shape_spec.end_dense_mask, 0xE);
+  EXPECT_EQ(shape_spec.shrink_axis_dense_mask, 0x10);
+}
+
+TEST(ValidateStridedSliceOpTest, HighRankInputShapeRespectsShapeSpecMaskBound) {
+  xla::ifrt::Shape processing_shape({}), final_shape({});
+  bool is_identity, is_simple_slice, slice_dim0;
+  IntVector begin, end, strides;
+  StridedSliceShapeSpec shape_spec;
+
+  // Rank 31 with shape_spec: verify distinct masks up to bit 30.
+  {
+    xla_serving::HostBuffer begin_tensor = AsTensor<int32_t>({1, 0, 0, 0});
+    xla_serving::HostBuffer end_tensor = AsTensor<int32_t>({2, 0, 1, 0});
+    xla_serving::HostBuffer strides_tensor = AsTensor<int32_t>({1, 1, 1, 1});
+    xla::ifrt::Shape rank31_shape(std::vector<int64_t>(31, 2));
+    EXPECT_OK(ValidateStridedSliceOp(
+        &begin_tensor, &end_tensor, strides_tensor, rank31_shape,
+        /*begin_mask_spec=*/0x1, /*end_mask_spec=*/0x4, /*ellipsis_mask=*/0x2,
+        /*new_axis_mask=*/0, /*shrink_axis_mask=*/0x8, &processing_shape,
+        &final_shape, &is_identity, &is_simple_slice, &slice_dim0, &begin, &end,
+        &strides, &shape_spec));
+    EXPECT_EQ(shape_spec.begin_dense_mask, (1 << 29) - 1);
+    EXPECT_EQ(shape_spec.end_dense_mask, ((1 << 30) - 1) & ~1);
+    EXPECT_EQ(shape_spec.shrink_axis_dense_mask, 1 << 30);
+  }
+
+  // Rank 32 with shape_spec: bit 31 fits in 32-bit int32_t masks (matching TF).
+  {
+    xla_serving::HostBuffer begin_tensor = AsTensor<int32_t>({0, 0});
+    xla_serving::HostBuffer end_tensor = AsTensor<int32_t>({0, 0});
+    xla_serving::HostBuffer strides_tensor = AsTensor<int32_t>({1, 1});
+    xla::ifrt::Shape rank32_shape(std::vector<int64_t>(32, 2));
+    EXPECT_OK(ValidateStridedSliceOp(
+        &begin_tensor, &end_tensor, strides_tensor, rank32_shape,
+        /*begin_mask_spec=*/0, /*end_mask_spec=*/0, /*ellipsis_mask=*/0x1,
+        /*new_axis_mask=*/0, /*shrink_axis_mask=*/0x2, &processing_shape,
+        &final_shape, &is_identity, &is_simple_slice, &slice_dim0, &begin, &end,
+        &strides, &shape_spec));
+    EXPECT_EQ(shape_spec.begin_dense_mask, std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(shape_spec.end_dense_mask, std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(shape_spec.shrink_axis_dense_mask,
+              std::numeric_limits<int32_t>::min());
+  }
+  {
+    xla_serving::HostBuffer strides_tensor = AsTensor<int32_t>({1});
+    xla::ifrt::Shape rank32_shape(std::vector<int64_t>(32, 2));
+    EXPECT_OK(ValidateStridedSliceOp(
+        /*begin_tensor=*/nullptr, /*end_tensor=*/nullptr, strides_tensor,
+        rank32_shape, /*begin_mask_spec=*/0, /*end_mask_spec=*/0,
+        /*ellipsis_mask=*/1, /*new_axis_mask=*/0, /*shrink_axis_mask=*/0,
+        &processing_shape, &final_shape, &is_identity, &is_simple_slice,
+        &slice_dim0, &begin, &end, &strides, &shape_spec));
+    EXPECT_EQ(shape_spec.begin_dense_mask, -1);
+    EXPECT_EQ(shape_spec.end_dense_mask, -1);
+    EXPECT_EQ(shape_spec.shrink_axis_dense_mask, 0);
+  }
+
+  // Rank 33 succeeds without shape_spec and fails with shape_spec.
+  xla_serving::HostBuffer strides_tensor = AsTensor<int32_t>({1});
+  xla::ifrt::Shape rank33_shape(std::vector<int64_t>(33, 2));
+  EXPECT_OK(ValidateStridedSliceOp(
+      /*begin_tensor=*/nullptr, /*end_tensor=*/nullptr, strides_tensor,
+      rank33_shape, /*begin_mask_spec=*/0, /*end_mask_spec=*/0,
+      /*ellipsis_mask=*/1, /*new_axis_mask=*/0, /*shrink_axis_mask=*/0,
+      &processing_shape, &final_shape, &is_identity, &is_simple_slice,
+      &slice_dim0, &begin, &end, &strides));
+  EXPECT_EQ(final_shape, rank33_shape);
+
+  EXPECT_THAT(
+      ValidateStridedSliceOp(
+          /*begin_tensor=*/nullptr, /*end_tensor=*/nullptr, strides_tensor,
+          rank33_shape, /*begin_mask_spec=*/0, /*end_mask_spec=*/0,
+          /*ellipsis_mask=*/1, /*new_axis_mask=*/0, /*shrink_axis_mask=*/0,
+          &processing_shape, &final_shape, &is_identity, &is_simple_slice,
+          &slice_dim0, &begin, &end, &strides, &shape_spec),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          ::testing::HasSubstr(
+              "Too many dimensions for 32-bit strided slice mask: 33")));
+}
+
+TEST(ValidateStridedSliceOpTest, HighRankDenseMasksStayIndependentPast32Dims) {
+  std::vector<int64_t> dims(35, 1);
+  dims[0] = 5;
+  dims[1] = 3;
+  dims[2] = 4;
+  dims[32] = 6;
+  dims[33] = 7;
+  dims[34] = 8;
+  xla::ifrt::Shape input_shape(dims);
+
+  // Sparse 0 -> dense 0 (unmasked), sparse 1 -> ellipsis (dense 1..31),
+  // sparse 2 -> dense 32 (begin_mask), sparse 3 -> dense 33 (end_mask),
+  // sparse 4 -> dense 34 (shrink_axis_mask).
+  xla_serving::HostBuffer begin_tensor = AsTensor<int32_t>({1, 0, 2, 2, -1});
+  xla_serving::HostBuffer end_tensor = AsTensor<int32_t>({4, 0, 5, 5, 0});
+  xla_serving::HostBuffer strides_tensor = AsTensor<int32_t>({1, 1, 1, 1, 1});
+
+  xla::ifrt::Shape processing_shape({}), final_shape({});
+  bool is_identity, is_simple_slice, slice_dim0;
+  IntVector begin, end, strides;
+
+  EXPECT_OK(ValidateStridedSliceOp(
+      &begin_tensor, &end_tensor, strides_tensor, input_shape,
+      /*begin_mask_spec=*/0x4, /*end_mask_spec=*/0x8, /*ellipsis_mask=*/0x2,
+      /*new_axis_mask=*/0, /*shrink_axis_mask=*/0x10, &processing_shape,
+      &final_shape, &is_identity, &is_simple_slice, &slice_dim0, &begin, &end,
+      &strides));
+  ASSERT_EQ(processing_shape.dims().size(), 35);
+  ASSERT_EQ(final_shape.dims().size(), 34);
+  EXPECT_EQ(begin[0], 1);
+  EXPECT_EQ(end[0], 4);
+  EXPECT_EQ(final_shape.dims()[0], 3);
+  EXPECT_EQ(final_shape.dims()[1], 3);
+  EXPECT_EQ(final_shape.dims()[2], 4);
+  EXPECT_EQ(begin[32], 0);
+  EXPECT_EQ(end[32], 5);
+  EXPECT_EQ(final_shape.dims()[32], 5);
+  EXPECT_EQ(begin[33], 2);
+  EXPECT_EQ(end[33], 7);
+  EXPECT_EQ(final_shape.dims()[33], 5);
+  EXPECT_EQ(begin[34], 7);
+  EXPECT_EQ(end[34], 8);
+  EXPECT_EQ(processing_shape.dims()[34], 1);
+  EXPECT_FALSE(is_identity);
+  EXPECT_TRUE(is_simple_slice);
+  EXPECT_FALSE(slice_dim0);
 }
 
 }  // namespace
