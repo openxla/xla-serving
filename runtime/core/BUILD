@@ -190,6 +190,7 @@ cc_library(
         "@xla//xla/python/ifrt:mock",
         "@xla//xla/python/ifrt:test_util",
         "@xla//xla/python/pjrt_ifrt:xla_ifrt",
+        "@xla//xla/tsl/concurrency:future",
         "@xla//xla/tsl/concurrency:ref_count",
         "@xla//xla/tsl/lib/core:status_test_util",
         "@xla//xla/tsl/platform:env",

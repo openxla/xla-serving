@@ -445,6 +445,22 @@ absl::StatusOr<xla::ifrt::ArrayRef> MakeAssembledArrayFromHostBuffer(
       xla::ifrt::SingleDeviceShardSemantics::kAddressableShards);
 }
 
+// Returns true when `array` already resides on a single addressable device with
+// a fully replicated sharding (`SingleDeviceSharding`, single-device
+// `HloSharding`, or replicated `ConcreteEvenSharding`), so it can be copied
+// directly to host without allocating a disassembled or replicated wrapper
+// array. Requires `IsFullyReplicated()` so shardings that `CopyToHostBuffer`
+// (`xla/python/ifrt/array.h`) is not guaranteed to support (`OpaqueSharding`,
+// `ConcreteSharding`, non-replicated `ConcreteEvenSharding`) fall back to
+// shard extraction (e.g., `ShardedNanoArray::CopyToHostBuffer` in
+// `xla/backends/cpu/nanort/ifrt_client.cc` fails while disassembly succeeds).
+bool CanCopyToHostDirectly(const xla::ifrt::Array& array) {
+  absl::Span<xla::ifrt::Device* const> devices =
+      array.sharding().devices()->devices();
+  return devices.size() == 1 && devices[0]->IsAddressable() &&
+         array.sharding().IsFullyReplicated();
+}
+
 // Returns a single-device array that holds all of `input_array`'s data, when
 // `ifrt_sharding` makes one exist: one replica of a replicated array, or the
 // only shard of an array placed on a single device. Returns nullptr for any
@@ -543,6 +559,15 @@ absl::StatusOr<tsl::Future<HostBuffer>> MakeHostBufferFromArrayHelper(
           << *ifrt_sharding;
   xla::ifrt::DType input_dtype = input_array.dtype();
   const xla::ifrt::Shape& input_shape = input_array.shape();
+
+  if (CanCopyToHostDirectly(input_array)) {
+    HostBuffer output_buffer(input_dtype, input_shape, allocator);
+    void* output_base = output_buffer.base();
+    return input_array
+        .CopyToHostBuffer(output_base, std::nullopt,
+                          xla::ifrt::ArrayCopySemantics::kDonateInput)
+        .MapTo(std::move(output_buffer));
+  }
 
   TF_ASSIGN_OR_RETURN(
       xla::ifrt::ArrayRef whole_array,
@@ -724,6 +749,12 @@ tsl::Future<> CopyArrayToHostBuffer(xla::ifrt::Client& ifrt_client,
   if (GetByteStrides(destination).has_value()) {
     return tsl::Future<>(absl::InvalidArgumentError(
         "The host buffer must be dense and row-major."));
+  }
+
+  if (CanCopyToHostDirectly(input_array)) {
+    return input_array.CopyToHostBuffer(
+        destination.base(), /*byte_strides=*/std::nullopt,
+        xla::ifrt::ArrayCopySemantics::kDonateInput);
   }
 
   absl::StatusOr<xla::ifrt::ArrayRef> whole_array =

@@ -54,6 +54,7 @@
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/python/ifrt/test_util.h"  // from @xla
 #include "xla/python/pjrt_ifrt/xla_sharding.h"  // from @xla
+#include "xla/tsl/concurrency/future.h"  // from @xla
 #include "xla/tsl/concurrency/ref_count.h"  // from @xla
 #include "xla/tsl/lib/core/status_test_util.h"  // from @xla
 #include "xla/tsl/platform/env.h"  // from @xla
@@ -1624,6 +1625,165 @@ TEST_F(CreateTiledHostBufferViewsTest,
   HostBuffer input_3 = AsHostBuffer<int32_t>({1, 2, 3}, xla::ifrt::Shape({3}));
   EXPECT_THAT(CreateTiledHostBufferViews(input_3, sharding_1d),
               absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(ShardingUtilsTest, SingleDeviceArrayCopiesDirectlyWithoutDisassembly) {
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::ifrt::Client> client,
+                          xla::ifrt::test_util::GetClient());
+  TF_ASSERT_OK_AND_ASSIGN(xla::ifrt::DeviceListRef single_device_list,
+                          xla::ifrt::test_util::GetDevices(client.get(), {0}));
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), tsl::ThreadOptions(),
+                                      "DirectD2HTest", /*num_threads=*/2);
+
+  const xla::ifrt::DType f32(xla::ifrt::DType::kF32);
+  const xla::ifrt::Shape shape({2, 2});
+  const float expected_values[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  xla::ifrt::ShardingRef single_device_sharding =
+      xla::ifrt::SingleDeviceSharding::Create(single_device_list->devices()[0],
+                                              xla::ifrt::MemoryKind());
+  xla::ifrt::ShardingRef hlo_replicated = xla::ifrt::HloSharding::Create(
+      single_device_list, xla::ifrt::MemoryKind(),
+      xla::HloSharding::Replicate());
+  xla::ifrt::ShardingRef hlo_single_device = xla::ifrt::HloSharding::Create(
+      single_device_list, xla::ifrt::MemoryKind(),
+      xla::HloSharding::SingleDevice(
+          single_device_list->devices()[0]->Id().value()));
+  xla::ifrt::ShardingRef concrete_even_replicated =
+      xla::ifrt::ConcreteEvenSharding::Create(single_device_list,
+                                              xla::ifrt::MemoryKind(), shape,
+                                              shape,
+                                              /*is_fully_replicated=*/true);
+  const std::vector<std::pair<xla::ifrt::ShardingRef, xla::ifrt::ShardingRef>>
+      sharding_cases = {
+          {single_device_sharding, single_device_sharding},
+          {hlo_replicated, hlo_replicated},
+          {hlo_single_device, hlo_single_device},
+          {concrete_even_replicated, single_device_sharding},
+      };
+
+  auto make_direct_copy_mock = [&](const xla::ifrt::ShardingRef& sharding) {
+    auto mock_array = tsl::MakeRef<::testing::NiceMock<xla::ifrt::MockArray>>();
+    ON_CALL(*mock_array, dtype()).WillByDefault(::testing::Return(f32));
+    ON_CALL(*mock_array, shape()).WillByDefault(::testing::ReturnRef(shape));
+    ON_CALL(*mock_array, sharding())
+        .WillByDefault(::testing::ReturnRef(*sharding));
+    EXPECT_CALL(*mock_array,
+                DisassembleIntoSingleDeviceArrays(::testing::_, ::testing::_))
+        .Times(0);
+    EXPECT_CALL(*mock_array, FullyReplicatedShard(::testing::_)).Times(0);
+    EXPECT_CALL(*mock_array,
+                CopyToHostBuffer(::testing::_, ::testing::_,
+                                 xla::ifrt::ArrayCopySemantics::kDonateInput))
+        .WillOnce([&](void* data, std::optional<absl::Span<const int64_t>>,
+                      xla::ifrt::ArrayCopySemantics) {
+          std::memcpy(data, expected_values, sizeof(expected_values));
+          return tsl::Future<>(absl::OkStatus());
+        });
+    return mock_array;
+  };
+
+  for (const auto& [input_sharding, output_sharding] : sharding_cases) {
+    SCOPED_TRACE(absl::StrCat(*input_sharding));
+    auto allocated_mock = make_direct_copy_mock(input_sharding);
+    TF_ASSERT_OK_AND_ASSIGN(
+        HostBuffer allocated_out,
+        MakeHostBufferFromArray(*client, *allocated_mock, output_sharding,
+                                single_device_list, thread_pool)
+            .Await());
+    EXPECT_THAT(allocated_out, HostBufferEq(AsHostBuffer<float>(
+                                   {1.0f, 2.0f, 3.0f, 4.0f}, shape)));
+
+    auto caller_mock = make_direct_copy_mock(input_sharding);
+    HostBuffer caller_dest =
+        AsHostBuffer<float>({0.0f, 0.0f, 0.0f, 0.0f}, shape);
+    ASSERT_OK(CopyArrayToHostBuffer(*client, *caller_mock, output_sharding,
+                                    caller_dest)
+                  .Await());
+    EXPECT_THAT(caller_dest, HostBufferEq(AsHostBuffer<float>(
+                                 {1.0f, 2.0f, 3.0f, 4.0f}, shape)));
+  }
+}
+
+TEST(ShardingUtilsTest, NonReplicatedSingleDeviceFallsBackToDisassembly) {
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::ifrt::Client> client,
+                          xla::ifrt::test_util::GetClient());
+  TF_ASSERT_OK_AND_ASSIGN(xla::ifrt::DeviceListRef single_device_list,
+                          xla::ifrt::test_util::GetDevices(client.get(), {0}));
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), tsl::ThreadOptions(),
+                                      "NonReplicatedD2HTest",
+                                      /*num_threads=*/2);
+
+  const xla::ifrt::DType f32(xla::ifrt::DType::kF32);
+  const xla::ifrt::Shape shape({2, 2});
+  const float expected_values[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<xla::ifrt::ShardingRef> non_replicated_shardings = {
+      xla::ifrt::OpaqueSharding::Create(single_device_list,
+                                        xla::ifrt::MemoryKind()),
+      xla::ifrt::ConcreteSharding::Create(single_device_list,
+                                          xla::ifrt::MemoryKind(), shape,
+                                          /*shard_shapes=*/{shape}),
+      xla::ifrt::ConcreteEvenSharding::Create(single_device_list,
+                                              xla::ifrt::MemoryKind(), shape,
+                                              shape,
+                                              /*is_fully_replicated=*/false),
+  };
+  xla::ifrt::ShardingRef single_device_sharding =
+      xla::ifrt::SingleDeviceSharding::Create(single_device_list->devices()[0],
+                                              xla::ifrt::MemoryKind());
+
+  auto make_fallback_mock = [&](const xla::ifrt::ShardingRef& input_sharding) {
+    auto shard_mock =
+        tsl::MakeRef<::testing::NiceMock<xla::ifrt::MockArray>>();
+    EXPECT_CALL(*shard_mock,
+                CopyToHostBuffer(::testing::_, ::testing::_,
+                                 xla::ifrt::ArrayCopySemantics::kAlwaysCopy))
+        .WillOnce([&](void* data, std::optional<absl::Span<const int64_t>>,
+                      xla::ifrt::ArrayCopySemantics) {
+          std::memcpy(data, expected_values, sizeof(expected_values));
+          return tsl::Future<>(absl::OkStatus());
+        });
+
+    auto mock_array =
+        tsl::MakeRef<::testing::NiceMock<xla::ifrt::MockArray>>();
+    ON_CALL(*mock_array, dtype()).WillByDefault(::testing::Return(f32));
+    ON_CALL(*mock_array, shape()).WillByDefault(::testing::ReturnRef(shape));
+    ON_CALL(*mock_array, sharding())
+        .WillByDefault(::testing::ReturnRef(*input_sharding));
+    EXPECT_CALL(*mock_array,
+                CopyToHostBuffer(::testing::_, ::testing::_, ::testing::_))
+        .Times(0);
+    EXPECT_CALL(*mock_array,
+                DisassembleIntoSingleDeviceArrays(
+                    xla::ifrt::ArrayCopySemantics::kDonateInput,
+                    xla::ifrt::SingleDeviceShardSemantics::kAddressableShards))
+        .WillOnce([shard_mock = std::move(shard_mock)]() mutable {
+          return std::vector<xla::ifrt::ArrayRef>{std::move(shard_mock)};
+        });
+    return mock_array;
+  };
+
+  for (const xla::ifrt::ShardingRef& input_sharding :
+       non_replicated_shardings) {
+    SCOPED_TRACE(absl::StrCat(*input_sharding));
+    auto allocated_mock = make_fallback_mock(input_sharding);
+    TF_ASSERT_OK_AND_ASSIGN(
+        HostBuffer out,
+        MakeHostBufferFromArray(*client, *allocated_mock,
+                                single_device_sharding, single_device_list,
+                                thread_pool)
+            .Await());
+    EXPECT_THAT(out, HostBufferEq(AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f},
+                                                      shape)));
+
+    auto caller_mock = make_fallback_mock(input_sharding);
+    HostBuffer caller_dest =
+        AsHostBuffer<float>({0.0f, 0.0f, 0.0f, 0.0f}, shape);
+    ASSERT_OK(CopyArrayToHostBuffer(*client, *caller_mock,
+                                    single_device_sharding, caller_dest)
+                  .Await());
+    EXPECT_THAT(caller_dest, HostBufferEq(AsHostBuffer<float>(
+                                 {1.0f, 2.0f, 3.0f, 4.0f}, shape)));
+  }
 }
 
 }  // namespace
