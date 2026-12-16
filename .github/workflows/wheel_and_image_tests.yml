@@ -236,6 +236,7 @@ jobs:
           # the warm remote cache so composite_processor_test.py and
           # examples/composite_processor also execute against the staged wheels.
           bazel --nosystem_rc build -c opt //data:xla_serving_data_test \
+            --linkopt=-Wl,--strip-all \
             --@rules_python//python/config_settings:python_version="${PYTHON_VERSION}" \
             --config=remote_cache_readonly \
             --output_filter=DONT_MATCH_ANYTHING \
