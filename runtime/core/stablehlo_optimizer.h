@@ -38,6 +38,13 @@ class StablehloOptimizer {
   struct Args {
     // The indices of the arguments in the module that are variables.
     std::vector<int64_t> variable_indices;
+    // Indices of module arguments that stay on device (e.g. inter-stage
+    // DeviceBuffer inputs) and should not have host-transfer optimizations
+    // applied.
+    std::vector<int64_t> skipped_input_indices;
+    // Indices of module outputs that stay on device (Placement::kDevice) and
+    // should not have host-transfer optimizations applied.
+    std::vector<int64_t> skipped_output_indices;
     xla::CompileOptionsProto* compile_options = nullptr;
   };
   virtual ~StablehloOptimizer() = default;

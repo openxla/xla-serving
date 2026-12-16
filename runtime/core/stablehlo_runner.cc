@@ -440,6 +440,37 @@ StableHloRunner::LookUpOrCreateExecutable(
   StablehloOptimizer::Args args;
   args.variable_indices.resize(module_bundle->input_offset);
   std::iota(args.variable_indices.begin(), args.variable_indices.end(), 0);
+  // Skip host-transfer optimizations (R1 flattening / host transpose) for
+  // inputs that arrive on-device (Placement::kDevice) and outputs that remain
+  // on-device (Placement::kDevice).
+  const auto& user_input_placements = loaded_stablehlo_->user_input_placements();
+  const int num_weights = loaded_stablehlo_->num_weights();
+  if (module_bundle->module_kept_var_indices.empty()) {
+    for (size_t user_idx = 0; user_idx < user_input_placements.size();
+         ++user_idx) {
+      if (user_input_placements[user_idx] == Placement::kDevice) {
+        args.skipped_input_indices.push_back(module_bundle->input_offset +
+                                             static_cast<int64_t>(user_idx));
+      }
+    }
+  } else {
+    for (size_t arg_idx = module_bundle->input_offset;
+         arg_idx < module_bundle->module_kept_var_indices.size(); ++arg_idx) {
+      int user_idx =
+          module_bundle->module_kept_var_indices[arg_idx] - num_weights;
+      if (user_idx >= 0 &&
+          static_cast<size_t>(user_idx) < user_input_placements.size() &&
+          user_input_placements[user_idx] == Placement::kDevice) {
+        args.skipped_input_indices.push_back(static_cast<int64_t>(arg_idx));
+      }
+    }
+  }
+  const auto& output_specs = loaded_stablehlo_->output_specs();
+  for (size_t out_idx = 0; out_idx < output_specs.size(); ++out_idx) {
+    if (output_specs[out_idx].placement == Placement::kDevice) {
+      args.skipped_output_indices.push_back(static_cast<int64_t>(out_idx));
+    }
+  }
   if (compile_options_.has_value()) {
     args.compile_options = &*compile_options_;
   }

@@ -35,6 +35,7 @@
 #include "absl/base/nullability.h"  // from @abseil-cpp
 #include "absl/base/optimization.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
+#include "absl/container/flat_hash_set.h"  // from @abseil-cpp
 #include "absl/flags/flag.h"  // from @abseil-cpp
 #include "absl/log/check.h"  // from @abseil-cpp
 #include "absl/log/log.h"  // from @abseil-cpp
@@ -615,12 +616,18 @@ GetStableHloMlirString(
 // proto representations in `Function`s.
 absl::StatusOr<std::unique_ptr<StableHlo>> BuildStableHloFromFunctions(
     absl::string_view model_path,
-    absl::Span<const xla_saved_model_manifest::Function* const>
-        stable_hlo_funcs) {
+    absl::Span<const xla_saved_model_manifest::Function* const> stable_hlo_funcs,
+    int num_weights = 0, absl::Span<const int> device_input_indices = {}) {
   std::vector<StableHlo::Spec> stablehlo_specs;
   stablehlo_specs.reserve(stable_hlo_funcs.size());
   for (const auto& func : stable_hlo_funcs) {
     TF_ASSIGN_OR_RETURN(std::vector<ArgSpec> input_specs, GetInputSpec(*func));
+    for (int user_idx : device_input_indices) {
+      int full_idx = num_weights + user_idx;
+      if (full_idx >= 0 && full_idx < static_cast<int>(input_specs.size())) {
+        input_specs[full_idx].placement = Placement::kDevice;
+      }
+    }
     TF_ASSIGN_OR_RETURN(std::vector<ArgSpec> output_specs,
                         GetOutputSpec(*func));
     TF_RETURN_IF_ERROR(CheckMimeAndDataType(
@@ -697,11 +704,14 @@ absl::StatusOr<std::unique_ptr<Kernel>> CreateStableHloRunnerOp(
     tsl::thread::ThreadPool* computation_thread_pool,
     IfrtLoadedVariableRegistry* ifrt_loaded_variable_registry,
     std::optional<int64_t> callback_id,
-    H2DTransferExecutor* absl_nullable h2d_transfer_executor) {
+    H2DTransferExecutor* absl_nullable h2d_transfer_executor,
+    absl::Span<const int> device_input_indices = {}) {
   KernelBuilderContext builder;
   TF_ASSIGN_OR_RETURN(
       std::unique_ptr<StableHlo> stablehlo,
-      BuildStableHloFromFunctions(create_options.model_path, stable_hlo_funcs));
+      BuildStableHloFromFunctions(create_options.model_path, stable_hlo_funcs,
+                                  static_cast<int>(weight_names.size()),
+                                  device_input_indices));
   TF_RETURN_IF_ERROR(builder.SetConfig(
       kStableHlo, std::shared_ptr<StableHlo>(std::move(stablehlo))));
   if (named_inputs != nullptr) {
@@ -1216,7 +1226,8 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadStableHloRunnerOp(
     const xla_saved_model_orchestration::NamedTensorTypeList* named_inputs,
     const xla_saved_model_orchestration::NamedTensorTypeList* named_outputs,
     const std::string& platform_name,
-    H2DTransferExecutor* absl_nullable h2d_transfer_executor) {
+    H2DTransferExecutor* absl_nullable h2d_transfer_executor,
+    absl::Span<const int> device_input_indices) {
   TF_ASSIGN_OR_RETURN(
       std::vector<const xla_saved_model_manifest::Function*> stablehlo_funcs,
       GetFunctionsByObjectName(manifest_objects_, model_function_name));
@@ -1264,7 +1275,8 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadStableHloRunnerOp(
       stablehlo_funcs, manifest_, loaded_weight_names, named_inputs,
       named_outputs, compile_options.has_value() ? &*compile_options : nullptr,
       ifrt_client, *create_options_, create_options_->computation_thread_pool,
-      &ifrt_loaded_variable_registry_, callback_id_, h2d_transfer_executor);
+      &ifrt_loaded_variable_registry_, callback_id_, h2d_transfer_executor,
+      device_input_indices);
 }
 
 absl::StatusOr<Interpreter::AotLoadResult> Interpreter::LoadAotExecutable(
@@ -1395,7 +1407,8 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadAotRunnerOp(
 absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadModelRunnerOp(
     const xla_saved_model_orchestration::Component& component,
     const xla_saved_model_orchestration::NamedTensorTypeList* named_inputs,
-    const xla_saved_model_orchestration::NamedTensorTypeList* named_outputs) {
+    const xla_saved_model_orchestration::NamedTensorTypeList* named_outputs,
+    absl::Span<const int> device_input_indices) {
   TF_ASSIGN_OR_RETURN(
       std::vector<const xla_saved_model_manifest::Function*> stablehlo_funcs,
       GetFunctionsByObjectName(manifest_objects_, component.function_name()));
@@ -1439,7 +1452,7 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadModelRunnerOp(
   return LoadStableHloRunnerOp(
       component.function_name(), component.weights_name(), named_inputs,
       named_outputs, create_options_->platform_name,
-      create_options_->h2d_transfer_executor);
+      create_options_->h2d_transfer_executor, device_input_indices);
 }
 
 absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadOnHostFunction(
@@ -1512,6 +1525,88 @@ absl::StatusOr<KernelGraph> Interpreter::LoadGraphFromComponentProto(
   TF_ASSIGN_OR_RETURN(std::optional<BatchIndices> batch_indices,
                       FindBatchIndices(components));
 
+  // Identify user input indices of each component that receive DEVICE-placed
+  // tensors from an upstream component so host-transfer optimizations (such as
+  // R1 input flattening) are skipped for on-device inter-stage inputs.
+  // For ROLE_MODEL components, consult the manifest Function's output specs
+  // (the runtime ground truth in StableHloRunnerBase) in addition to
+  // Component.named_signature.outputs.
+  auto get_manifest_device_output_indices =
+      [&](const xla_saved_model_orchestration::Component& comp) {
+        absl::flat_hash_set<int> indices;
+        if (comp.role() != xla_saved_model_orchestration::ROLE_MODEL) {
+          return indices;
+        }
+        auto funcs_or =
+            GetFunctionsByObjectName(manifest_objects_, comp.function_name());
+        if (!funcs_or.ok() || funcs_or->empty()) {
+          return indices;
+        }
+        auto out_specs_or = GetOutputSpec(*funcs_or->front());
+        if (!out_specs_or.ok()) {
+          return indices;
+        }
+        for (int j = 0; j < static_cast<int>(out_specs_or->size()); ++j) {
+          if ((*out_specs_or)[j].placement == Placement::kDevice) {
+            indices.insert(j);
+          }
+        }
+        return indices;
+      };
+
+  std::vector<std::vector<int>> component_device_input_indices(
+      components.size());
+  if (keyword_arguments_based) {
+    absl::flat_hash_set<std::string> device_placed_tensors;
+    for (int i = 0; i < components.size(); ++i) {
+      const auto& comp = components[i];
+      if (comp.has_named_signature() && comp.named_signature().has_inputs()) {
+        const auto& inputs = comp.named_signature().inputs().named_tensor_types();
+        for (int j = 0; j < inputs.size(); ++j) {
+          if (device_placed_tensors.contains(inputs[j].name())) {
+            component_device_input_indices[i].push_back(j);
+          }
+        }
+      }
+      if (comp.has_named_signature() && comp.named_signature().has_outputs()) {
+        const absl::flat_hash_set<int> manifest_device_outputs =
+            get_manifest_device_output_indices(comp);
+        const auto& outputs =
+            comp.named_signature().outputs().named_tensor_types();
+        for (int j = 0; j < outputs.size(); ++j) {
+          if (outputs[j].tensor_type().placement() ==
+                  xla_saved_model_type::DEVICE ||
+              manifest_device_outputs.contains(j)) {
+            device_placed_tensors.insert(outputs[j].name());
+          }
+        }
+      }
+    }
+  } else {
+    std::vector<int> prev_device_outputs;
+    for (int i = 0; i < components.size(); ++i) {
+      if (i > 0) {
+        component_device_input_indices[i] = prev_device_outputs;
+      }
+      prev_device_outputs.clear();
+      const auto& comp = components[i];
+      absl::flat_hash_set<int> device_output_set =
+          get_manifest_device_output_indices(comp);
+      if (comp.has_named_signature() && comp.named_signature().has_outputs()) {
+        const auto& outputs =
+            comp.named_signature().outputs().named_tensor_types();
+        for (int j = 0; j < outputs.size(); ++j) {
+          if (outputs[j].tensor_type().placement() ==
+              xla_saved_model_type::DEVICE) {
+            device_output_set.insert(j);
+          }
+        }
+      }
+      prev_device_outputs.assign(device_output_set.begin(),
+                                 device_output_set.end());
+    }
+  }
+
   std::vector<std::unique_ptr<Kernel>> loaded_kernels(components.size());
   // Explicitly start loading the on-device stablehlo runner op first to
   // accelerate the loading process.
@@ -1522,9 +1617,11 @@ absl::StatusOr<KernelGraph> Interpreter::LoadGraphFromComponentProto(
       NamedSignature named_signature =
           keyword_arguments_based ? GetNamedSignatureOfComponent(component)
                                   : NamedSignature{};
-      TF_ASSIGN_OR_RETURN(loaded_kernels[component_idx],
-                          LoadModelRunnerOp(component, named_signature.inputs,
-                                            named_signature.outputs));
+      TF_ASSIGN_OR_RETURN(
+          loaded_kernels[component_idx],
+          LoadModelRunnerOp(component, named_signature.inputs,
+                            named_signature.outputs,
+                            component_device_input_indices[component_idx]));
     }
   }
 

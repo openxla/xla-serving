@@ -304,7 +304,8 @@ class Interpreter {
       const xla_saved_model_orchestration::NamedTensorTypeList* named_outputs =
           nullptr,
       const std::string& platform_name = "",
-      H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr);
+      H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr,
+      absl::Span<const int> device_input_indices = {});
 
   // Loads the weights from the model.
   // Args:
@@ -342,7 +343,8 @@ class Interpreter {
       const xla_saved_model_orchestration::NamedTensorTypeList* named_inputs =
           nullptr,
       const xla_saved_model_orchestration::NamedTensorTypeList* named_outputs =
-          nullptr);
+          nullptr,
+      absl::Span<const int> device_input_indices = {});
 
   // Loads an AOT compiled executable for the given component and StableHLO
   // functions.

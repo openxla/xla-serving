@@ -14,6 +14,7 @@
 
 #include "runtime/core/loaded_stablehlo.h"  // from @xla_serving
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -214,6 +215,17 @@ absl::Status VerifyMultiBucketConsistency(
   return absl::OkStatus();
 }
 
+std::vector<std::optional<Placement>> ExtractUserInputPlacements(
+    const StableHlo& stablehlo, int num_weights, int num_user_inputs) {
+  std::vector<std::optional<Placement>> placements;
+  placements.reserve(num_user_inputs);
+  const auto& inputs = stablehlo.specs()[0].inputs;
+  for (size_t i = num_weights; i < inputs.size(); ++i) {
+    placements.push_back(inputs[i].placement);
+  }
+  return placements;
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<LoadedStableHlo>> LoadedStableHlo::CreateForAot(
@@ -229,8 +241,9 @@ absl::StatusOr<std::unique_ptr<LoadedStableHlo>> LoadedStableHlo::CreateForAot(
   return absl::WrapUnique(new LoadedStableHlo(
       /*concrete_module_bundles=*/std::nullopt,
       /*symbolic_module_bundle=*/std::nullopt, std::move(weight_specs),
-      /*output_specs=*/stablehlo->specs()[0].outputs, num_user_inputs,
-      num_outputs,
+      /*output_specs=*/stablehlo->specs()[0].outputs,
+      ExtractUserInputPlacements(*stablehlo, num_weights, num_user_inputs),
+      num_user_inputs, num_outputs,
       // TODO: Set has_streaming based on AOT executable metadata
       // when AOT + streaming execution is formally supported.
       /*has_streaming=*/false));
@@ -418,6 +431,7 @@ absl::StatusOr<std::unique_ptr<LoadedStableHlo>> LoadedStableHlo::Create(
   return absl::WrapUnique(new LoadedStableHlo(
       std::move(concrete_module_bundles), std::move(symbolic_module_bundle),
       std::move(weight_specs), /*output_specs=*/stablehlo->specs()[0].outputs,
+      ExtractUserInputPlacements(*stablehlo, num_weights, num_user_inputs),
       num_user_inputs, num_outputs, has_streaming));
 };
 
