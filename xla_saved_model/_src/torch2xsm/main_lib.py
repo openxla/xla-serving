@@ -13,14 +13,21 @@
 # limitations under the License.
 """Functions to Convert Pytorch Models to Jax and SHLO."""
 
+from collections.abc import Mapping
 from typing import Any
 
 import jax
 import torch
 import torchax as tx
+from torchax import interop as tx_interop
 
 from xla_saved_model._src.core import shlo_function
 from xla_saved_model._src.jax2xsm import main_lib as jax2xsm_lib
+
+try:
+  from xla_saved_model._src.torch2xsm import torchtpu_lib  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-module-attribute]
+except ImportError:
+  torchtpu_lib = None
 
 
 def convert_to_jax(pytorch_model: torch.nn.Module) -> tuple[Any, Any]:
@@ -31,18 +38,62 @@ def convert_to_jax(pytorch_model: torch.nn.Module) -> tuple[Any, Any]:
   return weights, jfunc
 
 
-def convert_to_shlo_fn(
+def _convert_via_torchax(
     pytorch_model: torch.nn.Module,
-    input_tensor: torch.Tensor,
+    sample_inputs: Any,
+    dynamic_shapes: Any = None,
+    sample_kwargs: Mapping[str, Any] | None = None,
     weights_name: str | None = None,
 ) -> shlo_function.ShloFunction:
-  """Converts a PyTorch model and sample input to an XSE ShloFunction."""
+  """Converts a PyTorch model to a ShloFunction via TorchAX."""
+  if sample_inputs is None:
+    raise ValueError("sample_inputs must be provided.")
+  if dynamic_shapes is not None:
+    raise NotImplementedError(
+        "dynamic_shapes is not supported by the TorchAX fallback."
+    )
+  if sample_kwargs:
+    raise NotImplementedError(
+        "sample_kwargs is not supported by the TorchAX fallback."
+    )
   weights, jfunc = convert_to_jax(pytorch_model)
-  input_tensor_shape = input_tensor.shape
-  input_tensor_dtype = input_tensor.detach().cpu().numpy().dtype
-  input_spec = (jax.ShapeDtypeStruct(input_tensor_shape, input_tensor_dtype),)
-
+  args = (
+      sample_inputs if isinstance(sample_inputs, tuple) else (sample_inputs,)
+  )
+  input_spec = jax.tree.map(
+      lambda leaf: jax.ShapeDtypeStruct(
+          leaf.shape, tx_interop.jax_view(leaf.dtype)
+      ),
+      args,
+  )
   exported = jax.export.export(jax.jit(jfunc))(weights, input_spec)
   return jax2xsm_lib.jax_exported_to_shlo_fn(
       exported, weights_name=weights_name
+  )
+
+
+def convert_to_shlo_fn(
+    pytorch_model: torch.nn.Module,
+    input_tensor: Any = None,
+    weights_name: str | None = None,
+    *,
+    dynamic_shapes: Any = None,
+    sample_kwargs: Mapping[str, Any] | None = None,
+    prefer_torchtpu: bool = True,
+) -> shlo_function.ShloFunction:
+  """Converts a PyTorch model and sample input to an XSE ShloFunction."""
+  if prefer_torchtpu and torchtpu_lib is not None:
+    return torchtpu_lib.convert_to_shlo_fn(
+        pytorch_model,
+        sample_inputs=input_tensor,
+        dynamic_shapes=dynamic_shapes,
+        sample_kwargs=sample_kwargs,
+        weights_name=weights_name,
+    )
+  return _convert_via_torchax(
+      pytorch_model,
+      sample_inputs=input_tensor,
+      dynamic_shapes=dynamic_shapes,
+      sample_kwargs=sample_kwargs,
+      weights_name=weights_name,
   )

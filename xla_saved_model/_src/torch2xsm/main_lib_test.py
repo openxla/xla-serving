@@ -14,6 +14,7 @@
 """Tests for torch2xsm main_lib."""
 
 import os
+from unittest import mock
 
 from absl.testing import absltest
 import jax
@@ -35,7 +36,9 @@ class MainLibTest(test_utils.XsmTestCase):
   def test_pt_model_against_jax(self):
     pt_model = nn.Linear(10, 10)
     input_tensor = torch.randn(1, 10)
-    shlo_fn_pt = main_lib.convert_to_shlo_fn(pt_model, input_tensor)
+    shlo_fn_pt = main_lib.convert_to_shlo_fn(
+        pt_model, input_tensor, prefer_torchtpu=False
+    )
 
     weights, jfunc = main_lib.convert_to_jax(pt_model)
 
@@ -70,6 +73,34 @@ class MainLibTest(test_utils.XsmTestCase):
     shlo_fn = main_lib.convert_to_shlo_fn(model, input_tensor)
 
     self.assertNotEmpty(shlo_fn.mlir_module_serialized)
+
+  def test_torchtpu_dispatch(self):
+    model = nn.Linear(4, 2)
+    x = torch.randn(1, 4)
+    fake_torchtpu = mock.Mock()
+    with mock.patch.object(main_lib, "torchtpu_lib", fake_torchtpu):
+      main_lib.convert_to_shlo_fn(model, x, weights_name="w")
+    fake_torchtpu.convert_to_shlo_fn.assert_called_once_with(
+        model,
+        sample_inputs=x,
+        dynamic_shapes=None,
+        sample_kwargs=None,
+        weights_name="w",
+    )
+
+  def test_torchax_fallback_errors(self):
+    model = nn.Linear(4, 2)
+    x = torch.randn(1, 4)
+    with self.assertRaises(ValueError):
+      main_lib.convert_to_shlo_fn(model, None, prefer_torchtpu=False)
+    with self.assertRaises(NotImplementedError):
+      main_lib.convert_to_shlo_fn(
+          model, x, dynamic_shapes={}, prefer_torchtpu=False
+      )
+    with self.assertRaises(NotImplementedError):
+      main_lib.convert_to_shlo_fn(
+          model, x, sample_kwargs={"k": x}, prefer_torchtpu=False
+      )
 
 
 if __name__ == "__main__":
