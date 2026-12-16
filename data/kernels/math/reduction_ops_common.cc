@@ -35,6 +35,7 @@ limitations under the License.
 #include "data/kernels/macros.h"  // from @xla_serving
 #include "data/kernels/math/reduction_ops.h"  // from @xla_serving
 #include "data/kernels/math/reduction_transform_config.pb.h"  // from @xla_serving
+#include "data/processor/cc/api/shape.h"  // from @xla_serving
 #include "data/processor/cc/api/transform_context.h"  // from @xla_serving
 #include "data/processor/cc/api/type_info.h"  // from @xla_serving
 #include "data/processor/cc/api/value.h"  // from @xla_serving
@@ -46,8 +47,10 @@ limitations under the License.
 
 namespace xla_serving::data::kernel {
 using ::xla_serving::data::composite::api::CreateTypeInfo;
+using ::xla_serving::data::composite::api::Dim;
 using ::xla_serving::data::composite::api::ExecuteContext;
 using ::xla_serving::data::composite::api::HostBufferSpec;
+using ::xla_serving::data::composite::api::PartialShape;
 using ::xla_serving::data::composite::api::ShapeInferenceContext;
 using ::xla_serving::data::composite::api::TypeInfo;
 using ::xla_serving::data::composite::api::Value;
@@ -87,13 +90,10 @@ absl::InlinedVector<int32_t, 8> ReductionHelper::permutation() {
 }
 
 template <typename Tperm>
-absl::Status SimplifyHelper(const xla::ifrt::Shape& data_shape,
-                            const xla_serving::HostBuffer& axis,
-                            absl::InlinedVector<bool, 4>& bitmap) {
-  auto axis_vec = axis.flat<Tperm>();
-  const int64_t data_dims = data_shape.dims().size();
-  for (int64_t i = 0; i < axis.shape().num_elements(); ++i) {
-    Tperm index = axis_vec(i);
+absl::Status ValidateAndMarkReductionAxes(
+    int64_t data_dims, absl::Span<const Tperm> axes,
+    absl::InlinedVector<bool, 4>& bitmap) {
+  for (Tperm index : axes) {
     if (index < -data_dims || index >= data_dims) {
       return absl::InvalidArgumentError(
           absl::StrCat("Invalid reduction dimension (", index,
@@ -108,6 +108,17 @@ absl::Status SimplifyHelper(const xla::ifrt::Shape& data_shape,
     bitmap[index] = true;
   }
   return absl::OkStatus();
+}
+
+template <typename Tperm>
+absl::Status SimplifyHelper(const xla::ifrt::Shape& data_shape,
+                            const xla_serving::HostBuffer& axis,
+                            absl::InlinedVector<bool, 4>& bitmap) {
+  auto axis_vec = axis.flat<Tperm>();
+  return ValidateAndMarkReductionAxes<Tperm>(
+      data_shape.dims().size(),
+      absl::MakeConstSpan(axis_vec.data(), axis.shape().num_elements()),
+      bitmap);
 }
 
 absl::Status ReductionHelper::Simplify(const xla_serving::HostBuffer& data,
@@ -277,13 +288,22 @@ absl::Status ReductionTransformBase<Derived>::PropagateSignatureImpl(
         absl::StrCat(Derived::kOpName, " expects tensor input"));
   }
   const auto& input_spec = context.inputs[0].spec();
-  ASSIGN_OR_RETURN(const xla::ifrt::Shape input_shape,
-                   input_spec.shape.GetStatic());
-  xla_serving::HostBuffer axes_hb = AxesVectorToHostBuffer(axis_);
-  ReductionHelper helper;
-  RETURN_IF_ERROR(helper.Simplify(input_shape, axes_hb, keep_dims_));
+  const int data_dims = static_cast<int>(input_spec.shape.dims().size());
+  absl::InlinedVector<bool, 4> bitmap(data_dims, false);
+  RETURN_IF_ERROR(ValidateAndMarkReductionAxes<int64_t>(
+      data_dims, absl::MakeConstSpan(axis_), bitmap));
+  PartialShape::Dimensions out_dims;
+  out_dims.reserve(data_dims);
+  for (int i = 0; i < data_dims; ++i) {
+    if (!bitmap[i]) {
+      out_dims.push_back(input_spec.shape.dims()[i]);
+    } else if (keep_dims_) {
+      out_dims.push_back(Dim::Static(1));
+    }
+  }
+  ASSIGN_OR_RETURN(PartialShape out_shape, PartialShape::Create(out_dims));
   context.outputs.push_back(
-      HostBufferSpec{input_spec.dtype, helper.out_shape()});
+      HostBufferSpec{input_spec.dtype, std::move(out_shape)});
   return absl::OkStatus();
 }
 

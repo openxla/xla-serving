@@ -61,6 +61,55 @@ class BucketPadOpTest(absltest.TestCase):
     expected = np.array([[7.0, 8.0, -1.0, -1.0, -1.0]], dtype=np.float32)
     np.testing.assert_array_equal(output_arr, expected)
 
+  def test_zero_dim_rank3_all_empty_candidate_batch(self):
+    # [B=2, C=0, M=3] -> [2, 4, 3] filled with pad_value.
+    input_arr = np.empty((2, 0, 3), dtype=np.int32)
+    host_buffer = composite_processor_pybind.HostBuffer.from_dlpack(input_arr)
+
+    output_buffer = bucket_pad.bucket_pad(
+        host_buffer, target_dimensions=[4, 8, 16], axis=1, pad_value=-1
+    )
+    output_arr = np.from_dlpack(output_buffer)
+
+    expected = np.full((2, 4, 3), -1, dtype=np.int32)
+    np.testing.assert_array_equal(output_arr, expected)
+
+  def test_empty_batch_outer_dim_zero(self):
+    # [B=0, C=0, M=3] -> [0, 4, 3].
+    input_arr = np.empty((0, 0, 3), dtype=np.float32)
+    host_buffer = composite_processor_pybind.HostBuffer.from_dlpack(input_arr)
+
+    output_buffer = bucket_pad.bucket_pad(
+        host_buffer, target_dimensions=[4, 8], axis=1
+    )
+    output_arr = np.from_dlpack(output_buffer)
+    self.assertEqual(output_arr.shape, (0, 4, 3))
+
+  def test_inner_dim_zero(self):
+    # [B=2, C=3, M=0] -> [2, 4, 0] and [2, 0, 0] -> [2, 4, 0].
+    for shape in ((2, 3, 0), (2, 0, 0)):
+      input_arr = np.empty(shape, dtype=np.float32)
+      host_buffer = composite_processor_pybind.HostBuffer.from_dlpack(input_arr)
+      output_buffer = bucket_pad.bucket_pad(
+          host_buffer, target_dimensions=[4, 8], axis=1
+      )
+      output_arr = np.from_dlpack(output_buffer)
+      self.assertEqual(output_arr.shape, (2, 4, 0))
+
+  def test_dynamic_partial_shape_with_zero_dim(self):
+    t = bucket_pad.BucketPadTransform(target_dimensions=[16, 32], axis=1)
+    ctx = composite_processor_pybind.ShapeInferenceContext()
+    ctx.inputs = [
+        composite_processor_pybind.ShapeInferenceValue(
+            composite_processor_pybind.HostBufferSpec(
+                np.dtype(np.int32), [None, 0, 4]
+            )
+        )
+    ]
+    t.transform.propagate_signature(ctx)
+    self.assertLen(ctx.outputs, 1)
+    self.assertEqual(ctx.outputs[0].spec().shape, (None, 16, 4))
+
   def test_exceeds_max_bucket_raises(self):
     input_arr = np.zeros((1, 10), dtype=np.float32)
     host_buffer = composite_processor_pybind.HostBuffer.from_dlpack(input_arr)

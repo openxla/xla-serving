@@ -44,9 +44,6 @@ class BucketPadTransform : public TransformBase {
   static absl::StatusOr<std::unique_ptr<BucketPadTransform>> CreateFromProto(
       const BucketPadArgs& args);
 
-  BucketPadTransform(std::vector<int64_t> target_dimensions, int32_t axis,
-                     utils::DefaultValue pad_value);
-
   absl::Status Execute(api::ExecuteContext& context) override;
 
   absl::Status PropagateSignatureImpl(
@@ -75,6 +72,9 @@ class BucketPadTransform : public TransformBase {
   const utils::DefaultValue& pad_value() const { return pad_value_; }
 
  private:
+  BucketPadTransform(std::vector<int64_t> target_dimensions, int32_t axis,
+                     utils::DefaultValue pad_value);
+
   std::vector<int64_t> target_dimensions_;
   int32_t axis_;
   utils::DefaultValue pad_value_;

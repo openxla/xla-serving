@@ -29,9 +29,12 @@ limitations under the License.
 #include "absl/strings/str_cat.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
+#include "data/kernels/api.h"  // from @xla_serving
 #include "data/kernels/macros.h"  // from @xla_serving
 #include "data/kernels/util/bcast.h"  // from @xla_serving
+#include "data/kernels/util/shape_utils.h"  // from @xla_serving
 #include "data/processor/cc/api/registry.h"  // from @xla_serving
+#include "data/processor/cc/api/shape.h"  // from @xla_serving
 #include "data/processor/cc/api/transform_context.h"  // from @xla_serving
 #include "data/processor/cc/core/transform.h"  // from @xla_serving
 #include "data/processor/proto/transform_config.pb.h"  // from @xla_serving
@@ -43,11 +46,8 @@ limitations under the License.
 
 namespace xla_serving::data::kernel {
 
-#if defined(__GNUC__) || defined(__clang__)
-#define ND_EXPORT_SYMBOL __attribute__((visibility("default")))
-#else
-#define ND_EXPORT_SYMBOL
-#endif
+template <typename Functor>
+xla::ifrt::DType GetBinaryOutputDType(xla::ifrt::DType in_dtype);
 
 // Shared base class providing common element-wise validation and signature
 // propagation logic, mirroring TensorFlow's BinaryOpShared.
@@ -68,12 +68,13 @@ class ND_EXPORT_SYMBOL BinaryOpShared
           absl::StrCat(op_name, " inputs are not broadcast-compatible. Got ",
                        a.shape(), " and ", b.shape()));
     }
+    RETURN_IF_ERROR(ShapeUtils::MakeShape(bcast.output_shape()).status());
     return absl::OkStatus();
   }
 
+  template <typename Functor = void>
   static absl::Status PropagateBinarySignature(
-      xla_serving::data::composite::api::ShapeInferenceContext& context,
-      absl::string_view op_name) {
+      api::ShapeInferenceContext& context, absl::string_view op_name) {
     if (context.inputs.size() != 2) {
       return absl::InvalidArgumentError(
           absl::StrCat(op_name, " expects 2 inputs"));
@@ -88,17 +89,20 @@ class ND_EXPORT_SYMBOL BinaryOpShared
       return absl::InvalidArgumentError(
           absl::StrCat(op_name, " inputs must have the same dtype"));
     }
-    // TODO: Broadcast partial shapes.
-    ASSIGN_OR_RETURN(const xla::ifrt::Shape a_shape, a.shape.GetStatic());
-    ASSIGN_OR_RETURN(const xla::ifrt::Shape b_shape, b.shape.GetStatic());
-    BCast bcast(a_shape, b_shape);
-    if (!bcast.IsValid()) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          op_name, " inputs are not broadcast-compatible: ", a.shape, " and ",
-          b.shape));
+    absl::StatusOr<api::PartialShape> out_shape =
+        a.shape.BroadcastWith(b.shape);
+    if (!out_shape.ok()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat(op_name, " inputs are not broadcast-compatible: ",
+                       a.shape.DebugString(), " and ", b.shape.DebugString(),
+                       " (", out_shape.status().message(), ")"));
     }
-    context.outputs.push_back(xla_serving::data::composite::api::HostBufferSpec{
-        a.dtype, BCast::ToShape(bcast.output_shape())});
+    xla::ifrt::DType out_dtype = a.dtype;
+    if constexpr (!std::is_void_v<Functor>) {
+      out_dtype = GetBinaryOutputDType<Functor>(a.dtype);
+    }
+    context.outputs.push_back(
+        api::HostBufferSpec{out_dtype, *std::move(out_shape)});
     return absl::OkStatus();
   }
 };
@@ -113,8 +117,7 @@ class ND_EXPORT_SYMBOL UnaryOpShared
  public:
   template <typename Functor = void>
   static absl::Status PropagateUnarySignature(
-      xla_serving::data::composite::api::ShapeInferenceContext& context,
-      absl::string_view op_name) {
+      api::ShapeInferenceContext& context, absl::string_view op_name) {
     if (context.inputs.size() != 1) {
       return absl::InvalidArgumentError(
           absl::StrCat(op_name, " expects 1 input"));
@@ -128,8 +131,7 @@ class ND_EXPORT_SYMBOL UnaryOpShared
     if constexpr (!std::is_void_v<Functor>) {
       out_dtype = GetUnaryOutputDType<Functor>(in_spec.dtype);
     }
-    context.outputs.push_back(xla_serving::data::composite::api::HostBufferSpec{
-        out_dtype, in_spec.shape});
+    context.outputs.push_back(api::HostBufferSpec{out_dtype, in_spec.shape});
     return absl::OkStatus();
   }
 };
@@ -188,6 +190,32 @@ xla::ifrt::DType GetUnaryOutputDType(xla::ifrt::DType in_dtype) {
   }
 }
 
+template <typename Functor>
+xla::ifrt::DType GetBinaryOutputDType(xla::ifrt::DType in_dtype) {
+  if constexpr (std::is_void_v<Functor>) {
+    return in_dtype;
+  } else {
+    switch (in_dtype.kind()) {
+#define CHECK_OUT_DTYPE(T, KIND)                                             \
+  case KIND:                                                                 \
+    if constexpr (std::is_invocable_v<Functor, T, T>) {                      \
+      using Ret =                                                            \
+          internal::status_or_value_type_t<decltype(std::declval<Functor>()( \
+              std::declval<T>(), std::declval<T>()))>;                       \
+      return xla::ifrt::DType(NativeAsDTypeKind<Ret>::value);                \
+    }                                                                        \
+    break;
+      ND_APPLY_ALL_NUMBER_CASE(CHECK_OUT_DTYPE)
+      CHECK_OUT_DTYPE(bool, xla::ifrt::DType::Kind::kPred)
+      CHECK_OUT_DTYPE(tsl::tstring, xla::ifrt::DType::Kind::kString)
+#undef CHECK_OUT_DTYPE
+      default:
+        break;
+    }
+    return in_dtype;
+  }
+}
+
 template <typename T, typename Functor>
 absl::Status ApplyUnaryOp(const xla_serving::HostBuffer& in, xla_serving::HostBuffer* out,
                           Functor functor, absl::string_view op_name) {
@@ -224,26 +252,40 @@ template <typename T, typename Functor>
 absl::Status ApplyBinaryOp(const xla_serving::HostBuffer& in1,
                            const xla_serving::HostBuffer& in2, xla_serving::HostBuffer* out,
                            Functor functor, absl::string_view op_name) {
-  const xla::ifrt::DType expected_dtype(NativeAsDTypeKind<T>::value);
-  if (in1.dtype() != expected_dtype || in2.dtype() != expected_dtype ||
-      out->dtype() != expected_dtype) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "Operator '", op_name, "' dtype mismatch: expected ", expected_dtype,
-        ", but got input 1 as ", in1.dtype(), ", and input 2 as ", in2.dtype(),
-        ", and output as ", out->dtype()));
-  }
   if constexpr (!std::is_invocable_v<Functor, T, T>) {
+    const xla::ifrt::DType expected_dtype(NativeAsDTypeKind<T>::value);
+    if (in1.dtype() != expected_dtype || in2.dtype() != expected_dtype ||
+        out->dtype() != expected_dtype) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Operator '", op_name, "' dtype mismatch: expected ", expected_dtype,
+          ", but got input 1 as ", in1.dtype(), ", and input 2 as ",
+          in2.dtype(), ", and output as ", out->dtype()));
+    }
     return absl::UnimplementedError(absl::StrCat(
         "Operator '", op_name,
         "' does not provide an implementation for dtype: ", in1.dtype()));
   } else {  // Required by C++17 `if constexpr` to discard the body below.
     using ReturnType = decltype(functor(std::declval<T>(), std::declval<T>()));
+    using OutT = internal::status_or_value_type_t<ReturnType>;
+    const xla::ifrt::DType expected_in_dtype(NativeAsDTypeKind<T>::value);
+    const xla::ifrt::DType expected_out_dtype(NativeAsDTypeKind<OutT>::value);
+    if (in1.dtype() != expected_in_dtype || in2.dtype() != expected_in_dtype ||
+        out->dtype() != expected_out_dtype) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Operator '", op_name, "' dtype mismatch: expected ",
+          expected_in_dtype == expected_out_dtype
+              ? absl::StrCat(expected_in_dtype)
+              : absl::StrCat("inputs ", expected_in_dtype, " and output ",
+                             expected_out_dtype),
+          ", but got input 1 as ", in1.dtype(), ", and input 2 as ",
+          in2.dtype(), ", and output as ", out->dtype()));
+    }
     auto src1_flat = in1.flat<T>();
     auto src2_flat = in2.flat<T>();
-    auto dst_flat = out->flat<T>();
+    auto dst_flat = out->flat<OutT>();
     const T* src1 = src1_flat.data();
     const T* src2 = src2_flat.data();
-    T* dst = dst_flat.data();
+    OutT* dst = dst_flat.data();
 
     // Fast path: identical shapes. Bypasses BCast construction/coalescing and
     // guarantees compile-time unit stride (+1) for SIMD auto-vectorization.
@@ -257,9 +299,9 @@ absl::Status ApplyBinaryOp(const xla_serving::HostBuffer& in1,
       for (int64_t i = 0; i < n; ++i) {
         if constexpr (internal::is_status_or_v<ReturnType>) {
           ASSIGN_OR_RETURN(auto val, functor(src1[i], src2[i]));
-          dst[i] = static_cast<T>(val);
+          dst[i] = static_cast<OutT>(val);
         } else {
-          dst[i] = static_cast<T>(functor(src1[i], src2[i]));
+          dst[i] = static_cast<OutT>(functor(src1[i], src2[i]));
         }
       }
       return absl::OkStatus();
@@ -274,7 +316,8 @@ absl::Status ApplyBinaryOp(const xla_serving::HostBuffer& in1,
           "Operator '", op_name, "' inputs are not broadcast-compatible: ",
           in1.shape(), " and ", in2.shape()));
     }
-    const auto expected_out_shape = BCast::ToShape(bcast.output_shape());
+    ASSIGN_OR_RETURN(const xla::ifrt::Shape expected_out_shape,
+                     ShapeUtils::MakeShape(bcast.output_shape()));
     if (out->shape() != expected_out_shape) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Operator '", op_name, "' output buffer has incorrect shape: ",
@@ -325,10 +368,10 @@ absl::Status ApplyBinaryOp(const xla_serving::HostBuffer& in1,
         if constexpr (internal::is_status_or_v<ReturnType>) {
           ASSIGN_OR_RETURN(auto val,
                            functor(p1[j * inner_s1], p2[j * inner_s2]));
-          dst[dst_idx++] = static_cast<T>(val);
+          dst[dst_idx++] = static_cast<OutT>(val);
         } else {
           dst[dst_idx++] =
-              static_cast<T>(functor(p1[j * inner_s1], p2[j * inner_s2]));
+              static_cast<OutT>(functor(p1[j * inner_s1], p2[j * inner_s2]));
         }
       }
 
@@ -349,7 +392,7 @@ absl::Status ApplyBinaryOp(const xla_serving::HostBuffer& in1,
   }
 }
 
-// Type dispatching engine for Jax Data HostBuffers
+// Type dispatching engine for HostBuffers
 template <typename Functor>
 absl::Status DispatchUnary(const xla_serving::HostBuffer& in, xla_serving::HostBuffer* out,
                            Functor functor, absl::string_view op_name) {
@@ -400,7 +443,12 @@ class ND_EXPORT_SYMBOL BinaryOp : public BinaryOpShared {
                                              xla_serving::HostBuffer b) {
     RETURN_IF_ERROR(ValidateBinaryInputs(a, b, Derived::kOpName));
     BCast bcast(a.shape(), b.shape());
-    xla_serving::HostBuffer out(a.dtype(), BCast::ToShape(bcast.output_shape()));
+    ASSIGN_OR_RETURN(xla::ifrt::Shape out_shape,
+                     ShapeUtils::MakeShape(bcast.output_shape()));
+    ASSIGN_OR_RETURN(
+        xla_serving::HostBuffer out,
+        xla_serving::HostBuffer::Create(GetBinaryOutputDType<Functor>(a.dtype()),
+                                std::move(out_shape)));
     RETURN_IF_ERROR(DispatchBinary(a, b, &out, Functor{}, Derived::kOpName));
     return out;
   }
@@ -414,9 +462,8 @@ class ND_EXPORT_SYMBOL BinaryOp : public BinaryOpShared {
 
  protected:
   absl::Status PropagateSignatureImpl(
-      xla_serving::data::composite::api::ShapeInferenceContext& context)
-      const override {
-    return PropagateBinarySignature(context, Derived::kOpName);
+      api::ShapeInferenceContext& context) const override {
+    return PropagateBinarySignature<Functor>(context, Derived::kOpName);
   }
 };
 
@@ -444,8 +491,7 @@ class ND_EXPORT_SYMBOL UnaryOp : public UnaryOpShared {
 
  protected:
   absl::Status PropagateSignatureImpl(
-      xla_serving::data::composite::api::ShapeInferenceContext& context)
-      const override {
+      api::ShapeInferenceContext& context) const override {
     return PropagateUnarySignature<Functor>(context, Derived::kOpName);
   }
 };

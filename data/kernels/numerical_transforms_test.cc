@@ -1993,21 +1993,93 @@ TEST(NumericalTransformsTest, ReduceSumTransformPropagateSignature) {
   EXPECT_EQ(context.outputs[0].spec().shape, Shape({2}));
 }
 
-TEST(NumericalTransformsTest, ReduceSumTransformRejectsUnknownDimension) {
-  ASSERT_OK_AND_ASSIGN(auto sum_t,
-                       ReduceSumTransform::Create(std::vector<int64_t>{1}));
+TEST(NumericalTransformsTest, ReduceSumTransformPropagatesUnknownDimension) {
   const std::vector<ShapeInferenceValue> inputs = {
       HostBufferSpec{DType(DType::kF32),
                      PartialShapeOrDie({Dim::Unknown(), Dim::Static(3)})},
   };
-  ShapeInferenceContext context;
-  context.inputs = inputs;
 
-  // The error names the transform.
-  EXPECT_THAT(sum_t->PropagateSignature(context),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("ReduceSumTransform: Shape [?,3] is not fully "
-                                 "known: dimension 0 is unknown")));
+  {
+    ASSERT_OK_AND_ASSIGN(auto sum_t,
+                         ReduceSumTransform::Create(std::vector<int64_t>{1}));
+    ShapeInferenceContext context;
+    context.inputs = inputs;
+    ASSERT_OK(sum_t->PropagateSignature(context));
+    ASSERT_EQ(context.outputs.size(), 1);
+    EXPECT_EQ(context.outputs[0].spec().shape,
+              PartialShapeOrDie({Dim::Unknown()}));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto sum_keep_t,
+        ReduceSumTransform::Create(std::vector<int64_t>{1},
+                                   /*keep_dims=*/true));
+    ShapeInferenceContext context;
+    context.inputs = inputs;
+    ASSERT_OK(sum_keep_t->PropagateSignature(context));
+    ASSERT_EQ(context.outputs.size(), 1);
+    EXPECT_EQ(context.outputs[0].spec().shape,
+              PartialShapeOrDie({Dim::Unknown(), Dim::Static(1)}));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(auto sum_axis0_t,
+                         ReduceSumTransform::Create(std::vector<int64_t>{0}));
+    ShapeInferenceContext context;
+    context.inputs = inputs;
+    ASSERT_OK(sum_axis0_t->PropagateSignature(context));
+    ASSERT_EQ(context.outputs.size(), 1);
+    EXPECT_EQ(context.outputs[0].spec().shape, Shape({3}));
+  }
+
+  // Negative axis and empty axes preserve unknown dimensions properly.
+  {
+    ASSERT_OK_AND_ASSIGN(auto sum_neg_t,
+                         ReduceSumTransform::Create(std::vector<int64_t>{-1}));
+    ShapeInferenceContext context;
+    context.inputs = inputs;
+    ASSERT_OK(sum_neg_t->PropagateSignature(context));
+    ASSERT_EQ(context.outputs.size(), 1);
+    EXPECT_EQ(context.outputs[0].spec().shape,
+              PartialShapeOrDie({Dim::Unknown()}));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(auto sum_empty_t,
+                         ReduceSumTransform::Create(std::vector<int64_t>{}));
+    ShapeInferenceContext context;
+    context.inputs = inputs;
+    ASSERT_OK(sum_empty_t->PropagateSignature(context));
+    ASSERT_EQ(context.outputs.size(), 1);
+    EXPECT_EQ(context.outputs[0].spec().shape,
+              PartialShapeOrDie({Dim::Unknown(), Dim::Static(3)}));
+  }
+
+  // Duplicate axes (including negative alias) and out-of-bounds axes fail with
+  // transform name prefix.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        auto dup_t, ReduceSumTransform::Create(std::vector<int64_t>{0, -2}));
+    ShapeInferenceContext context;
+    context.inputs = inputs;
+    EXPECT_THAT(dup_t->PropagateSignature(context),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("ReduceSumTransform: Invalid reduction "
+                                   "arguments: Axes contains duplicate "
+                                   "dimension: 0")));
+  }
+
+  {
+    ASSERT_OK_AND_ASSIGN(auto bad_t,
+                         ReduceSumTransform::Create(std::vector<int64_t>{2}));
+    ShapeInferenceContext context;
+    context.inputs = inputs;
+    EXPECT_THAT(
+        bad_t->PropagateSignature(context),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("ReduceSumTransform: Invalid reduction dimension")));
+  }
 }
 
 TEST(NumericalTransformsTest, MaximumMinimumTransforms) {

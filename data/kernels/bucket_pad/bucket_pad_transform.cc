@@ -21,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -32,6 +33,7 @@
 #include "absl/strings/str_format.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
 #include "data/kernels/bucket_pad/bucket_pad_transform.pb.h"  // from @xla_serving
+#include "data/kernels/util/shape_utils.h"  // from @xla_serving
 #include "data/processor/cc/api/registry.h"  // from @xla_serving
 #include "data/processor/cc/api/shape.h"  // from @xla_serving
 #include "data/processor/cc/api/transform_context.h"  // from @xla_serving
@@ -109,26 +111,41 @@ absl::Status ExecuteTypedPad(const xla_serving::HostBuffer& input,
         "Integer overflow in output byte size calculation.");
   }
 
+  // Nothing to copy or fill when an outer or inner dimension is 0 (e.g. an
+  // empty batch [0, C, M]). Avoid dereferencing or performing pointer
+  // arithmetic on potentially null empty-buffer data pointers.
+  if (outer_size == 0 || inner_size == 0) {
+    return absl::OkStatus();
+  }
+
   const T* in_ptr = static_cast<const T*>(input.base());
   T* out_ptr = static_cast<T*>(output.base());
 
   if (inner_size == 1) {
     for (int64_t i = 0; i < outer_size; ++i) {
-      const T* src = in_ptr + i * in_dim;
       T* dst = out_ptr + i * target_dim;
-      std::memcpy(dst, src, in_dim * sizeof(T));
-      std::fill_n(dst + in_dim, target_dim - in_dim, pad_val);
+      if (in_dim > 0) {
+        const T* src = in_ptr + i * in_dim;
+        std::memcpy(dst, src, in_dim * sizeof(T));
+      }
+      if (target_dim > in_dim) {
+        std::fill_n(dst + in_dim, target_dim - in_dim, pad_val);
+      }
     }
   } else {
     for (int64_t i = 0; i < outer_size; ++i) {
-      for (int64_t j = 0; j < in_dim; ++j) {
-        const T* src = in_ptr + (i * in_dim + j) * inner_size;
-        T* dst = out_ptr + (i * target_dim + j) * inner_size;
-        std::memcpy(dst, src, inner_size * sizeof(T));
+      if (in_dim > 0) {
+        for (int64_t j = 0; j < in_dim; ++j) {
+          const T* src = in_ptr + (i * in_dim + j) * inner_size;
+          T* dst = out_ptr + (i * target_dim + j) * inner_size;
+          std::memcpy(dst, src, inner_size * sizeof(T));
+        }
       }
-      for (int64_t j = in_dim; j < target_dim; ++j) {
-        T* dst = out_ptr + (i * target_dim + j) * inner_size;
-        std::fill_n(dst, inner_size, pad_val);
+      if (target_dim > in_dim) {
+        for (int64_t j = in_dim; j < target_dim; ++j) {
+          T* dst = out_ptr + (i * target_dim + j) * inner_size;
+          std::fill_n(dst, inner_size, pad_val);
+        }
       }
     }
   }
@@ -182,10 +199,10 @@ absl::StatusOr<xla_serving::HostBuffer> BucketPadTransform::operator()(
   }
 
   for (int i = 0; i < rank; ++i) {
-    if (in_dims[i] <= 0) {
+    if (in_dims[i] < 0) {
       return absl::InvalidArgumentError(
           absl::StrCat("Input dimension at axis ", i,
-                       " must be positive, got: ", in_dims[i]));
+                       " must be non-negative, got: ", in_dims[i]));
     }
   }
 
@@ -212,18 +229,10 @@ absl::StatusOr<xla_serving::HostBuffer> BucketPadTransform::operator()(
   std::vector<int64_t> out_dims(in_dims.begin(), in_dims.end());
   out_dims[norm_axis] = target_dim;
 
-  int64_t total_elements = 1;
-  for (int64_t dim : out_dims) {
-    if (dim > 0 && total_elements > std::numeric_limits<int64_t>::max() / dim) {
-      return absl::InvalidArgumentError(
-          "Integer overflow in output shape calculation.");
-    }
-    total_elements *= dim;
-  }
-
-  xla::ifrt::Shape out_shape(out_dims);
-
-  xla_serving::HostBuffer output(input.dtype(), out_shape);
+  ASSIGN_OR_RETURN(xla::ifrt::Shape out_shape,
+                   kernel::ShapeUtils::MakeShape(out_dims));
+  ASSIGN_OR_RETURN(xla_serving::HostBuffer output,
+                   xla_serving::HostBuffer::Create(input.dtype(), out_shape));
 
   switch (input.dtype().kind()) {
     case xla::ifrt::DType::kF32:
@@ -315,10 +324,10 @@ absl::Status BucketPadTransform::PropagateSignatureImpl(
   }
 
   // The padded dimension is unknown unless the input dimension is known and
-  // positive, and fits in a bucket.
+  // non-negative, and fits in a bucket.
   api::Dim out_dim = api::Dim::Unknown();
   const std::optional<int64_t> in_dim = in_spec.shape.dims()[norm_axis].Value();
-  if (in_dim.has_value() && *in_dim > 0) {
+  if (in_dim.has_value() && *in_dim >= 0) {
     auto it = std::lower_bound(target_dimensions_.begin(),
                                target_dimensions_.end(), *in_dim);
     if (it != target_dimensions_.end()) {

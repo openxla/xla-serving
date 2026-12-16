@@ -275,7 +275,7 @@ TEST(OpCommonTest, TestPropagateSignatureUnarySuccess) {
   EXPECT_EQ(context.outputs[0].spec().dtype, DType(DType::kF32));
 }
 
-TEST(OpCommonTest, TestPropagateSignatureRejectsUnknownDimension) {
+TEST(OpCommonTest, TestBinaryOpSignatureBroadcastsUnknownDim) {
   const xla_serving::data::composite::api::HostBufferSpec known{
       .dtype = DType(DType::kS32),
       .shape = Shape({2, 3}),
@@ -291,17 +291,92 @@ TEST(OpCommonTest, TestPropagateSignatureRejectsUnknownDimension) {
 
   xla_serving::data::composite::api::ShapeInferenceContext lhs_context;
   lhs_context.inputs = unknown_lhs;
-  EXPECT_THAT(
-      BinaryOpShared::PropagateBinarySignature(lhs_context, "TestAddTransform"),
-      StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("is not fully known")));
+  ASSERT_OK(BinaryOpShared::PropagateBinarySignature(lhs_context,
+                                                     "TestAddTransform"));
+  ASSERT_EQ(lhs_context.outputs.size(), 1);
+  EXPECT_EQ(lhs_context.outputs[0].spec().shape, Shape({2, 3}));
 
   xla_serving::data::composite::api::ShapeInferenceContext rhs_context;
   rhs_context.inputs = unknown_rhs;
+  ASSERT_OK(BinaryOpShared::PropagateBinarySignature(rhs_context,
+                                                     "TestAddTransform"));
+  ASSERT_EQ(rhs_context.outputs.size(), 1);
+  EXPECT_EQ(rhs_context.outputs[0].spec().shape, Shape({2, 3}));
+
+  // Broadcasting two partial shapes with unknown dimensions.
+  const std::vector<xla_serving::data::composite::api::ShapeInferenceValue>
+      both_unknown = {
+          xla_serving::data::composite::api::HostBufferSpec{
+              .dtype = DType(DType::kS32),
+              .shape = PartialShapeOrDie({Dim::Unknown(), Dim::Static(1)}),
+          },
+          xla_serving::data::composite::api::HostBufferSpec{
+              .dtype = DType(DType::kS32),
+              .shape = PartialShapeOrDie({Dim::Static(2), Dim::Unknown()}),
+          },
+      };
+  xla_serving::data::composite::api::ShapeInferenceContext both_context;
+  both_context.inputs = both_unknown;
+  ASSERT_OK(BinaryOpShared::PropagateBinarySignature(both_context,
+                                                     "TestAddTransform"));
+  ASSERT_EQ(both_context.outputs.size(), 1);
+  EXPECT_EQ(both_context.outputs[0].spec().shape,
+            PartialShapeOrDie({Dim::Static(2), Dim::Unknown()}));
+
+  // Incompatible known dims alongside unknown dims still fail.
+  const std::vector<xla_serving::data::composite::api::ShapeInferenceValue>
+      bad_unknown = {
+          unknown,
+          xla_serving::data::composite::api::HostBufferSpec{
+              .dtype = DType(DType::kS32),
+              .shape = PartialShapeOrDie({Dim::Unknown(), Dim::Static(4)}),
+          },
+      };
+  xla_serving::data::composite::api::ShapeInferenceContext bad_context;
+  bad_context.inputs = bad_unknown;
   EXPECT_THAT(
-      BinaryOpShared::PropagateBinarySignature(rhs_context, "TestAddTransform"),
+      BinaryOpShared::PropagateBinarySignature(bad_context, "TestAddTransform"),
       StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("is not fully known")));
+               HasSubstr("TestAddTransform inputs are not broadcast-compatible:"
+                         " [?,3] and [?,4]")));
+}
+
+TEST(OpCommonTest, TestBinaryOpBroadcastOversizedOutputFails) {
+  ASSERT_OK_AND_ASSIGN(auto transform, TestAddTransform::Create());
+  xla_serving::HostBuffer a(DType(DType::kS32), Shape({1LL << 30, 1, 0}));
+  xla_serving::HostBuffer b(DType(DType::kS32), Shape({1, 1LL << 30, 0}));
+  EXPECT_THAT((*transform)(std::move(a), std::move(b)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("(2**63 - 1) / 128")));
+
+  std::vector<xla_serving::data::composite::api::ShapeInferenceValue> inputs = {
+      xla_serving::data::composite::api::HostBufferSpec{
+          .dtype = DType(DType::kS32), .shape = Shape({1LL << 30, 1})},
+      xla_serving::data::composite::api::HostBufferSpec{
+          .dtype = DType(DType::kS32), .shape = Shape({1, 1LL << 30})},
+  };
+  xla_serving::data::composite::api::ShapeInferenceContext context;
+  context.inputs = inputs;
+  EXPECT_THAT(
+      BinaryOpShared::PropagateBinarySignature(context, "TestAddTransform"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("(2**63 - 1) / 128")));
+}
+
+TEST(OpCommonTest, TestBinaryOpRejectsOutputExceedingHostBufferMaxElements) {
+  // Broadcast of [1, 2^17] and [2^16, 1] produces 2^33 elements, passing
+  // ShapeUtils::MakeShape ((2^63 - 1) / 128) but exceeding HostBuffer's
+  // default 2^32 element cap; HostBuffer::Create must return an error.
+  ASSERT_OK_AND_ASSIGN(auto transform, TestAddTransform::Create());
+  ASSERT_OK_AND_ASSIGN(
+      xla_serving::HostBuffer a,
+      xla_serving::HostBuffer::Create(DType(DType::kU8), Shape({1, 1 << 17})));
+  ASSERT_OK_AND_ASSIGN(
+      xla_serving::HostBuffer b,
+      xla_serving::HostBuffer::Create(DType(DType::kU8), Shape({1 << 16, 1})));
+  EXPECT_THAT((*transform)(std::move(a), std::move(b)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("HostBuffer shape too large")));
 }
 
 TEST(OpCommonTest, TestPropagateSignatureUnaryForwardsUnknownDimension) {
@@ -620,6 +695,86 @@ TEST(OpCommonTest, TestApplyBinaryOpIncorrectOutputShape) {
                                    "TestAddTransform"),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("output buffer has incorrect shape")));
+}
+
+struct TestLessFunctor {
+  template <typename T, std::enable_if_t<std::is_arithmetic_v<T>, int> = 0>
+  bool operator()(T a, T b) const {
+    return a < b;
+  }
+};
+ND_DECLARE_BINARY_OP(TestLessTransform, TestLessFunctor);
+
+TEST(OpCommonTest, TestBinaryOpDerivedOutputDType) {
+  EXPECT_EQ(GetBinaryOutputDType<void>(DType(DType::kF32)), DType(DType::kF32));
+  EXPECT_EQ(GetBinaryOutputDType<TestLessFunctor>(DType(DType::kF32)),
+            DType(DType::kPred));
+  EXPECT_EQ(GetBinaryOutputDType<TestLessFunctor>(DType(DType::kString)),
+            DType(DType::kString));
+
+  ASSERT_OK_AND_ASSIGN(auto transform, TestLessTransform::Create());
+
+  const std::vector<xla_serving::data::composite::api::ShapeInferenceValue> inputs =
+      {
+          xla_serving::data::composite::api::HostBufferSpec{
+              .dtype = DType(DType::kF32),
+              .shape = PartialShapeOrDie({Dim::Unknown(), Dim::Static(1)}),
+          },
+          xla_serving::data::composite::api::HostBufferSpec{
+              .dtype = DType(DType::kF32),
+              .shape = PartialShapeOrDie({Dim::Static(2), Dim::Static(3)}),
+          },
+  };
+  xla_serving::data::composite::api::ShapeInferenceContext ctx;
+  ctx.inputs = inputs;
+  ASSERT_OK(BinaryOpShared::PropagateBinarySignature<TestLessFunctor>(
+      ctx, "TestLessTransform"));
+  ASSERT_EQ(ctx.outputs.size(), 1);
+  EXPECT_EQ(ctx.outputs[0].spec().dtype, DType(DType::kPred));
+  EXPECT_EQ(ctx.outputs[0].spec().shape, Shape({2, 3}));
+
+  auto a = CreateBuffer<float>({3}, {1.0f, 5.0f, 3.0f});
+  auto b = CreateBuffer<float>({3}, {2.0f, 4.0f, 3.0f});
+  auto wrong_out = CreateBuffer<int32_t>({3}, {0, 0, 0});
+  EXPECT_THAT(
+      ApplyBinaryOp<float>(a, b, &wrong_out, TestLessFunctor{}, "TestLess"),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("Operator 'TestLess' dtype mismatch: expected inputs F32 "
+                    "and output PRED, but got input 1 as F32, and input 2 as "
+                    "F32, and output as S32")));
+
+  // Non-invocable dtype still reports mismatch before returning Unimplemented.
+  EXPECT_THAT(
+      ApplyBinaryOp<tsl::tstring>(a, b, &wrong_out, TestLessFunctor{},
+                                  "TestLess"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Operator 'TestLess' dtype mismatch: expected STRING, "
+                         "but got input 1 as F32, and input 2 as F32, and "
+                         "output as S32")));
+
+  // Same-shape fast path with derived output dtype.
+  ASSERT_OK_AND_ASSIGN(auto out, (*transform)(std::move(a), std::move(b)));
+  EXPECT_EQ(out.dtype(), DType(DType::kPred));
+  EXPECT_EQ(out.shape(), Shape({3}));
+  auto out_flat = out.flat<bool>();
+  EXPECT_TRUE(out_flat(0));
+  EXPECT_FALSE(out_flat(1));
+  EXPECT_FALSE(out_flat(2));
+
+  // Broadcast path with derived output dtype: [2, 1] < [1, 3] -> [2, 3].
+  auto bcast_a = CreateBuffer<float>({2, 1}, {2.0f, 5.0f});
+  auto bcast_b = CreateBuffer<float>({1, 3}, {1.0f, 3.0f, 5.0f});
+  ASSERT_OK_AND_ASSIGN(auto bcast_out,
+                       (*transform)(std::move(bcast_a), std::move(bcast_b)));
+  EXPECT_EQ(bcast_out.dtype(), DType(DType::kPred));
+  EXPECT_EQ(bcast_out.shape(), Shape({2, 3}));
+  auto bcast_flat = bcast_out.flat<bool>();
+  const std::vector<bool> expected_bcast = {false, true,  true,
+                                            false, false, false};
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_EQ(bcast_flat(i), expected_bcast[i]) << "at index " << i;
+  }
 }
 
 }  // namespace

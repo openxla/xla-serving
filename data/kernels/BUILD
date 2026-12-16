@@ -186,6 +186,7 @@ cc_library(
     hdrs = ["op_common.h"],
     defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_MACROS"],
     deps = [
+        ":api",
         ":macros",
         "@abseil-cpp//absl/container:inlined_vector",
         "@abseil-cpp//absl/status",
@@ -196,7 +197,9 @@ cc_library(
         "@tsl//tsl/platform:tstring",
         "@xla//xla/python/ifrt",
         "@xla_serving//data/kernels/util:bcast",
+        "@xla_serving//data/kernels/util:shape_utils",
         "@xla_serving//data/processor/cc/api:registry",
+        "@xla_serving//data/processor/cc/api:shape",
         "@xla_serving//data/processor/cc/api:transform_context",
         "@xla_serving//data/processor/cc/core:transform",
         "@xla_serving//data/processor/proto:transform_config_cc_proto",
