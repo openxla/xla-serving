@@ -625,11 +625,4 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
   return results;
 }
 
-absl::StatusOr<std::unique_ptr<H2DTransferExecutor>>
-ArenaH2DTransferExecutorFactory::Create(
-    xla::ifrt::Client* client, xla::ifrt::DeviceListRef device_list,
-    tsl::thread::ThreadPool* thread_pool) {
-  return ArenaH2DTransferExecutor::Create(client, thread_pool, options_);
-}
-
 }  // namespace xla_serving

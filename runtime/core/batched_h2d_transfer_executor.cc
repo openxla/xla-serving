@@ -420,7 +420,7 @@ absl::StatusOr<std::optional<BatchPlan>> GetBatchPlanIfEligible(
 
 absl::StatusOr<std::unique_ptr<H2DTransferExecutor>>
 BatchedH2DTransferExecutor::Create(
-    xla::ifrt::Client* client, xla::ifrt::DeviceListRef device_list,
+    xla::ifrt::Client* client,
     tsl::thread::ThreadPool* absl_nonnull thread_pool, Options options) {
   xla::ifrt::PjRtCompatibleClient* pjrt_compatible_client =
       xla::ifrt::dyn_cast_or_null<xla::ifrt::PjRtCompatibleClient>(client);
@@ -433,15 +433,13 @@ BatchedH2DTransferExecutor::Create(
         "BatchedH2DTransferExecutor requires a non-null thread_pool.");
   }
   return absl::WrapUnique(new BatchedH2DTransferExecutor(
-      pjrt_compatible_client, std::move(device_list), thread_pool, options));
+      pjrt_compatible_client, thread_pool, options));
 }
 
 BatchedH2DTransferExecutor::BatchedH2DTransferExecutor(
     xla::ifrt::PjRtCompatibleClient* client,
-    xla::ifrt::DeviceListRef device_list,
     tsl::thread::ThreadPool* absl_nonnull thread_pool, Options options)
     : client_(client),
-      device_list_(std::move(device_list)),
       thread_pool_(thread_pool),
       options_(std::move(options)) {}
 
@@ -573,19 +571,11 @@ BatchedH2DTransferExecutor::ExecuteTransfer(
     TF_ASSIGN_OR_RETURN(
         results[idx],
         sharding_internal::MakeArrayFromHostBuffer(
-            *client_, inputs[idx], device_list_, input_shardings[idx],
-            *thread_pool_));
+            *client_, inputs[idx], input_shardings[idx]->devices(),
+            input_shardings[idx], *thread_pool_));
   }
 
   return results;
-}
-
-absl::StatusOr<std::unique_ptr<H2DTransferExecutor>>
-BatchedH2DTransferExecutorFactory::Create(
-    xla::ifrt::Client* client, xla::ifrt::DeviceListRef device_list,
-    tsl::thread::ThreadPool* absl_nonnull thread_pool) {
-  return BatchedH2DTransferExecutor::Create(
-      client, std::move(device_list), thread_pool, options_);
 }
 
 }  // namespace xla_serving

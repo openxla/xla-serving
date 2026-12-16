@@ -199,18 +199,13 @@ TEST(ArenaH2DTransferExecutorCreateTest, CpuClientReturnsUnimplemented) {
   if (client->platform_id() != xla::CpuId()) {
     GTEST_SKIP() << "Client is not a CPU backend.";
   }
-  TF_ASSERT_OK_AND_ASSIGN(xla::ifrt::DeviceListRef device_list,
-                          xla::ifrt::test_util::GetDevices(client.get(), {0}));
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), tsl::ThreadOptions(),
                                       "TestThreadPool", /*num_threads=*/2);
   ArenaH2DTransferExecutor::Options options;
-  ArenaH2DTransferExecutorFactory factory(options);
 
   EXPECT_THAT(
       ArenaH2DTransferExecutor::Create(client.get(), &thread_pool, options),
       StatusIs(absl::StatusCode::kUnimplemented));
-  EXPECT_THAT(factory.Create(client.get(), device_list, &thread_pool),
-              StatusIs(absl::StatusCode::kUnimplemented));
 }
 
 TEST(ArenaH2DTransferExecutorCreateTest,
@@ -1436,35 +1431,6 @@ TEST_F(ArenaH2DTransferExecutorTest,
                                         {single_device_sharding,
                                          opaque_sharding}),
               StatusIs(absl::StatusCode::kUnimplemented));
-}
-
-TEST_F(ArenaH2DTransferExecutorTest, FactoryCreate) {
-  ArenaH2DTransferExecutor::Options options;
-  options.individual_transfer_threshold_in_bytes = 32 * 1024;
-  ArenaH2DTransferExecutorFactory factory(options);
-
-  TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<H2DTransferExecutor> executor,
-      factory.Create(client_.get(), device_list_, thread_pool_.get()));
-  ASSERT_NE(executor, nullptr);
-
-  xla::ifrt::ShardingRef sharding = xla::ifrt::SingleDeviceSharding::Create(
-      device_list_->devices()[0], xla::ifrt::MemoryKind());
-  HostBuffer in = AsHostBuffer<float>({42.0f}, xla::ifrt::Shape({1}));
-
-  std::vector<HostBuffer> inputs = {in};
-  std::vector<xla::ifrt::ShardingRef> shardings = {sharding};
-
-  TF_ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> results,
-                          executor->ExecuteTransfer(inputs, shardings));
-  ASSERT_EQ(results.size(), 1);
-
-  TF_ASSERT_OK_AND_ASSIGN(
-      HostBuffer out,
-      sharding_internal::MakeHostBufferFromArray(
-          *client_, *results[0], sharding, device_list_, *thread_pool_)
-          .Await());
-  EXPECT_THAT(out, HostBufferEq(in));
 }
 
 }  // namespace

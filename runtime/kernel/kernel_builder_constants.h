@@ -42,6 +42,8 @@ inline constexpr absl::string_view kFunctionFlatOutputSignature =
 inline constexpr absl::string_view kServingCoreSelector =
     "serving_core_selector";
 inline constexpr absl::string_view kAllocator = "allocator";
+inline constexpr absl::string_view kH2DTransferExecutor =
+    "h2d_transfer_executor";
 inline constexpr absl::string_view kStableCallbackId = "stable_callback_id";
 
 // Constants for AOT execution path.

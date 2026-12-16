@@ -866,12 +866,12 @@ StableHloRunnerBase::DataConverter::DataConverter(
     absl_nonnull std::shared_ptr<xla::ifrt::Client> ifrt_client,
     xla::ifrt::DeviceListRef device_list,
     tsl::thread::ThreadPool* absl_nonnull thread_pool,
-    std::unique_ptr<H2DTransferExecutor> h2d_transfer_executor,
+    H2DTransferExecutor* absl_nullable h2d_transfer_executor,
     Allocator* absl_nonnull allocator)
     : ifrt_client_(std::move(ifrt_client)),
       device_list_(std::move(device_list)),
       thread_pool_(thread_pool),
-      h2d_transfer_executor_(std::move(h2d_transfer_executor)),
+      h2d_transfer_executor_(h2d_transfer_executor),
       allocator_(allocator),
       arena_cell_(input_transfer_counter->GetCell("arena")),
       default_cell_(input_transfer_counter->GetCell("default")) {}
@@ -1137,7 +1137,7 @@ StableHloRunnerBase::StableHloRunnerBase(
     xla::ifrt::DeviceListRef assigned_device_list,
     absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices,
     ServingCoreSelector* absl_nullable serving_core_selector,
-    std::unique_ptr<H2DTransferExecutorFactory> h2d_transfer_executor_factory,
+    H2DTransferExecutor* absl_nullable h2d_transfer_executor,
     std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator)
     : model_io_metadata_(std::move(model_io_metadata)),
       default_output_placements_(
@@ -1149,7 +1149,7 @@ StableHloRunnerBase::StableHloRunnerBase(
       ifrt_loaded_variable_registry_(*ifrt_loaded_variable_registry),
       weights_(std::move(weights)),
       serving_core_selector_(serving_core_selector),
-      h2d_transfer_executor_factory_(std::move(h2d_transfer_executor_factory)),
+      h2d_transfer_executor_(h2d_transfer_executor),
       allocator_(allocator) {}
 
 absl::Status StableHloRunnerBase::Init(
@@ -1174,16 +1174,10 @@ absl::Status StableHloRunnerBase::Init(
 absl::Status StableHloRunnerBase::CreateResourcesPerDeviceList(
     xla::ifrt::DeviceListRef device_list,
     tsl::thread::ThreadPool* thread_pool) {
-  std::unique_ptr<H2DTransferExecutor> h2d_transfer_executor;
-  if (h2d_transfer_executor_factory_ != nullptr) {
-    TF_ASSIGN_OR_RETURN(h2d_transfer_executor,
-                        h2d_transfer_executor_factory_->Create(
-                            ifrt_client_.get(), device_list, thread_pool));
-  }
   device_list_to_resources_map_[device_list] =
       std::make_unique<ResourcesPerDeviceList>(
-          ifrt_client_, device_list, thread_pool,
-          std::move(h2d_transfer_executor), allocator_);
+          ifrt_client_, device_list, thread_pool, h2d_transfer_executor_,
+          allocator_);
   return absl::OkStatus();
 }
 

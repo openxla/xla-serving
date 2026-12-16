@@ -72,7 +72,7 @@ TEST_F(BatchedH2DTransferExecutorTest, SizeMismatchReturnsInvalidArgument) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   HostBuffer input0 = AsHostBuffer<float>({1.0f, 2.0f}, xla::ifrt::Shape({2}));
   HostBuffer input1 = AsHostBuffer<float>({3.0f, 4.0f}, xla::ifrt::Shape({2}));
@@ -95,7 +95,7 @@ __attribute__((no_sanitize("nullability")))
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnonnull"
   EXPECT_THAT(
-      BatchedH2DTransferExecutor::Create(client_.get(), device_list_,
+      BatchedH2DTransferExecutor::Create(client_.get(),
                                          /*thread_pool=*/nullptr, options),
       StatusIs(absl::StatusCode::kInvalidArgument));
 #pragma GCC diagnostic pop
@@ -106,7 +106,7 @@ TEST_F(BatchedH2DTransferExecutorTest, EmptyInputsSucceeds) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   std::vector<HostBuffer> inputs = {};
   std::vector<xla::ifrt::ShardingRef> shardings = {};
@@ -122,7 +122,7 @@ TEST_F(BatchedH2DTransferExecutorTest,
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::ifrt::Device* device = device_list_->devices()[0];
   xla::ifrt::ShardingRef sharding =
@@ -173,7 +173,7 @@ TEST_F(BatchedH2DTransferExecutorTest, StringTensorsRouteToDefaultPath) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::ifrt::Device* device = device_list_->devices()[0];
   xla::ifrt::ShardingRef sharding =
@@ -204,7 +204,7 @@ TEST_F(BatchedH2DTransferExecutorTest, PackedSubByteDtypeRoutesToDefaultPath) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::ifrt::Device* device = device_list_->devices()[0];
   xla::ifrt::ShardingRef sharding =
@@ -237,7 +237,7 @@ TEST_F(BatchedH2DTransferExecutorTest, BatchedTransferStridedSingleDevice) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::ifrt::Device* device = device_list_->devices()[0];
   xla::ifrt::ShardingRef sharding =
@@ -275,7 +275,7 @@ TEST_F(BatchedH2DTransferExecutorTest, BatchedTransferStridedReplicated) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::HloSharding replicated_sharding = xla::HloSharding::Replicate();
   xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
@@ -312,7 +312,7 @@ TEST_F(BatchedH2DTransferExecutorTest, BatchedTransferStridedTiled) {
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<H2DTransferExecutor> executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   // Tiled 1D sharding across 2 devices.
   xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({2});
@@ -349,7 +349,7 @@ TEST_F(BatchedH2DTransferExecutorTest, BatchedTransferTransposed2D) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::ifrt::Device* device = device_list_->devices()[0];
   xla::ifrt::ShardingRef sharding =
@@ -386,7 +386,7 @@ TEST_F(BatchedH2DTransferExecutorTest, ZeroElementTensorSupport) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::ifrt::Device* device = device_list_->devices()[0];
   xla::ifrt::ShardingRef sharding =
@@ -420,7 +420,7 @@ TEST_F(BatchedH2DTransferExecutorTest, HloShardingSingleDeviceSupport) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::ifrt::Device* dev0 = device_list_->devices()[0];
   xla::ifrt::Device* dev1 = device_list_->devices()[1];
@@ -465,7 +465,7 @@ TEST_F(BatchedH2DTransferExecutorTest, MultiDeviceSingleDeviceSharding) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::ifrt::ShardingRef sharding0 = xla::ifrt::SingleDeviceSharding::Create(
       device_list_->devices()[0], xla::ifrt::MemoryKind());
@@ -502,7 +502,7 @@ TEST_F(BatchedH2DTransferExecutorTest, BatchedTransferReplicated) {
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::HloSharding replicated_sharding = xla::HloSharding::Replicate();
   xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
@@ -553,7 +553,7 @@ TEST_F(BatchedH2DTransferExecutorTest,
   TF_ASSERT_OK_AND_ASSIGN(
       auto executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::ifrt::ShardingRef sharding_dev0 =
       xla::ifrt::SingleDeviceSharding::Create(device_list_->devices()[0],
@@ -597,7 +597,7 @@ TEST_F(BatchedH2DTransferExecutorTest, BatchedTransferTiled1D) {
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<H2DTransferExecutor> executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({2});
   xla::ifrt::ShardingRef ifrt_sharding = xla::ifrt::HloSharding::Create(
@@ -644,7 +644,7 @@ TEST_F(BatchedH2DTransferExecutorTest, BatchedTransferTiled2D) {
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<H2DTransferExecutor> executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   // Tiled along axis 0 (rows): shape [4, 2] partitioned 2x1 -> [2, 2] per device.
   xla::HloSharding tiled_sharding_axis0 = xla::HloSharding::IotaTile({2, 1});
@@ -700,7 +700,7 @@ TEST_F(BatchedH2DTransferExecutorTest, BatchedTransferTiled3D) {
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<H2DTransferExecutor> executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   // 3D tensor of shape [2, 4, 2] tiled along axis 1 (2 partitions).
   xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({1, 2, 1});
@@ -747,7 +747,7 @@ TEST_F(BatchedH2DTransferExecutorTest, BatchedTransferTiled4D) {
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<H2DTransferExecutor> executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   // 4D tensor of shape [2, 2, 4, 2] tiled along axis 2 (2 partitions).
   xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({1, 1, 2, 1});
@@ -795,7 +795,7 @@ TEST_F(BatchedH2DTransferExecutorTest,
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<H2DTransferExecutor> executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   xla::ifrt::ShardingRef sharding_dev0 =
       xla::ifrt::SingleDeviceSharding::Create(device_list_->devices()[0],
@@ -860,7 +860,7 @@ TEST_F(BatchedH2DTransferExecutorTest, UnevenTiledInputReturnsError) {
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<H2DTransferExecutor> executor,
       BatchedH2DTransferExecutor::Create(
-          client_.get(), device_list_, thread_pool_.get(), options));
+          client_.get(), thread_pool_.get(), options));
 
   // Tensor of size 3 tiled across 2 devices is not evenly splittable.
   xla::HloSharding tiled_sharding = xla::HloSharding::IotaTile({2});
@@ -876,34 +876,6 @@ TEST_F(BatchedH2DTransferExecutorTest, UnevenTiledInputReturnsError) {
   // [1]), which the batching planner rejects with UnimplementedError.
   EXPECT_THAT(executor->ExecuteTransfer(inputs, shardings),
               StatusIs(absl::StatusCode::kUnimplemented));
-}
-
-TEST_F(BatchedH2DTransferExecutorTest, FactoryCreate) {
-  BatchedH2DTransferExecutor::Options options;
-  BatchedH2DTransferExecutorFactory factory(options);
-
-  TF_ASSERT_OK_AND_ASSIGN(
-      auto executor,
-      factory.Create(client_.get(), device_list_, thread_pool_.get()));
-  ASSERT_NE(executor, nullptr);
-
-  xla::ifrt::ShardingRef sharding = xla::ifrt::SingleDeviceSharding::Create(
-      device_list_->devices()[0], xla::ifrt::MemoryKind());
-  HostBuffer in = AsHostBuffer<float>({42.0f}, xla::ifrt::Shape({1}));
-
-  std::vector<HostBuffer> inputs = {in};
-  std::vector<xla::ifrt::ShardingRef> shardings = {sharding};
-
-  TF_ASSERT_OK_AND_ASSIGN(auto results,
-                          executor->ExecuteTransfer(inputs, shardings));
-  ASSERT_EQ(results.size(), 1);
-
-  TF_ASSERT_OK_AND_ASSIGN(
-      HostBuffer out,
-      sharding_internal::MakeHostBufferFromArray(
-          *client_, *results[0], sharding, device_list_, *thread_pool_)
-          .Await());
-  EXPECT_THAT(out, HostBufferEq(in));
 }
 
 }  // namespace

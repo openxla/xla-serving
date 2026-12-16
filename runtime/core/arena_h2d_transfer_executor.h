@@ -31,7 +31,6 @@
 #include "xla/pjrt/host_memory_allocator.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
 #include "xla/python/ifrt/client.h"  // from @xla
-#include "xla/python/ifrt/device_list.h"  // from @xla
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/python/pjrt_ifrt/pjrt_client.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
@@ -91,22 +90,6 @@ class ArenaH2DTransferExecutor : public H2DTransferExecutor {
   // Thread pool used for fallback transfers. Not owned.
   tsl::thread::ThreadPool* absl_nonnull thread_pool_;
   Options options_;
-};
-
-class ArenaH2DTransferExecutorFactory : public H2DTransferExecutorFactory {
- public:
-  explicit ArenaH2DTransferExecutorFactory(
-      ArenaH2DTransferExecutor::Options options = {})
-      : options_(std::move(options)) {}
-
-  ~ArenaH2DTransferExecutorFactory() override = default;
-
-  absl::StatusOr<std::unique_ptr<H2DTransferExecutor>> Create(
-      xla::ifrt::Client* client, xla::ifrt::DeviceListRef device_list,
-      tsl::thread::ThreadPool* thread_pool) override;
-
- private:
-  ArenaH2DTransferExecutor::Options options_;
 };
 
 }  // namespace xla_serving

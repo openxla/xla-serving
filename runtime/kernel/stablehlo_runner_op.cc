@@ -33,6 +33,7 @@
 #include "runtime/core/allocator.h"  // from @xla_serving
 #include "runtime/core/default_allocator.h"  // from @xla_serving
 #include "runtime/core/flat_signature.h"  // from @xla_serving
+#include "runtime/core/h2d_transfer_executor.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/ifrt_loaded_variable_registry.h"  // from @xla_serving
 #include "runtime/core/stablehlo.h"  // from @xla_serving
@@ -207,6 +208,15 @@ absl::StatusOr<std::unique_ptr<Kernel>> StableHloRunnerOp::Create(
     return allocator_status.status();
   }
 
+  H2DTransferExecutor* h2d_transfer_executor = nullptr;
+  if (absl::StatusOr<H2DTransferExecutor*> executor =
+          context.GetConfig<H2DTransferExecutor*>(kH2DTransferExecutor);
+      executor.ok()) {
+    h2d_transfer_executor = *executor;
+  } else if (!absl::IsNotFound(executor.status())) {
+    return executor.status();
+  }
+
   const size_t num_weights = weights.size();
   StableHloRunnerOptions base_options{
       .client = std::move(ifrt_client),
@@ -215,6 +225,7 @@ absl::StatusOr<std::unique_ptr<Kernel>> StableHloRunnerOp::Create(
       .weights = std::move(weights),
       .assigned_devices = std::move(assigned_devices),
       .callback_id = callback_id,
+      .h2d_transfer_executor = h2d_transfer_executor,
       .allocator = allocator,
   };
 

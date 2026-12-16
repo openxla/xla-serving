@@ -91,6 +91,10 @@ struct StableHloRunnerOptions {
   absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices;
   // Optional ID for host callback dispatch in streaming execution.
   std::optional<int64_t> callback_id = std::nullopt;
+  // Optional non-owning executor for host-to-device input transfers. Must
+  // outlive the runner. When null, inputs are transferred individually via the
+  // default path.
+  H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr;
   // Host memory allocator used for D2H output `HostBuffer` allocations.
   Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance();
 };
@@ -388,7 +392,7 @@ class StableHloRunnerBase {
         absl_nonnull std::shared_ptr<xla::ifrt::Client> ifrt_client,
         xla::ifrt::DeviceListRef device_list,
         tsl::thread::ThreadPool* absl_nonnull thread_pool,
-        std::unique_ptr<H2DTransferExecutor> h2d_transfer_executor = nullptr,
+        H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr,
         Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance());
 
     // Converts the inputs from `HostBuffer` to `xla::ifrt::Array`.
@@ -436,7 +440,8 @@ class StableHloRunnerBase {
     const xla::ifrt::DeviceListRef device_list_;
     // NOT OWNED.
     tsl::thread::ThreadPool* const absl_nonnull thread_pool_;
-    const std::unique_ptr<H2DTransferExecutor> h2d_transfer_executor_;
+    // NOT OWNED.
+    H2DTransferExecutor* const absl_nullable h2d_transfer_executor_;
     // NOT OWNED.
     Allocator* const absl_nonnull allocator_;
     tsl::monitoring::CounterCell* const arena_cell_;
@@ -450,11 +455,11 @@ class StableHloRunnerBase {
         absl_nonnull std::shared_ptr<xla::ifrt::Client> ifrt_client,
         xla::ifrt::DeviceListRef device_list,
         tsl::thread::ThreadPool* absl_nonnull thread_pool,
-        std::unique_ptr<H2DTransferExecutor> h2d_transfer_executor,
+        H2DTransferExecutor* absl_nullable h2d_transfer_executor,
         Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance())
         : data_converter(std::make_unique<DataConverter>(
               std::move(ifrt_client), device_list, thread_pool,
-              std::move(h2d_transfer_executor), allocator)) {}
+              h2d_transfer_executor, allocator)) {}
 
     std::unique_ptr<DataConverter> data_converter;
     // IFRT array for weights. They are looked up from the registry.
@@ -529,8 +534,7 @@ class StableHloRunnerBase {
       xla::ifrt::DeviceListRef assigned_device_list,
       absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices,
       ServingCoreSelector* absl_nullable serving_core_selector = nullptr,
-      std::unique_ptr<H2DTransferExecutorFactory>
-          h2d_transfer_executor_factory = nullptr,
+      H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr,
       std::optional<int64_t> callback_id = std::nullopt,
       Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance());
 
@@ -615,7 +619,8 @@ class StableHloRunnerBase {
   // propagated through Interpreter::Run.
   static std::atomic<uint32_t> launch_id_;
   ServingCoreSelector* absl_nullable serving_core_selector_;
-  std::unique_ptr<H2DTransferExecutorFactory> h2d_transfer_executor_factory_;
+  // NOT OWNED.
+  H2DTransferExecutor* const absl_nullable h2d_transfer_executor_;
   // NOT OWNED.
   Allocator* const absl_nonnull allocator_;
   absl::flat_hash_map<xla::ifrt::DeviceListRef,

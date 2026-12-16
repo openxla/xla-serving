@@ -95,12 +95,9 @@ namespace xla_serving {
 
 class MockH2DTransferExecutor : public H2DTransferExecutor {
  public:
-  explicit MockH2DTransferExecutor(xla::ifrt::Client* client,
-                                   xla::ifrt::DeviceListRef device_list,
-                                   tsl::thread::ThreadPool* thread_pool)
-      : client_(client),
-        device_list_(std::move(device_list)),
-        thread_pool_(thread_pool) {}
+  MockH2DTransferExecutor(xla::ifrt::Client* client,
+                          tsl::thread::ThreadPool* thread_pool)
+      : client_(client), thread_pool_(thread_pool) {}
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const xla_serving::HostBuffer> inputs,
@@ -109,7 +106,7 @@ class MockH2DTransferExecutor : public H2DTransferExecutor {
     for (int i = 0; i < inputs.size(); ++i) {
       TF_ASSIGN_OR_RETURN(auto array_result,
                           sharding_internal::MakeArrayFromHostBuffer(
-                              *client_, inputs[i], device_list_,
+                              *client_, inputs[i], input_shardings[i]->devices(),
                               input_shardings[i], *thread_pool_));
       result.push_back(std::move(array_result));
     }
@@ -118,43 +115,15 @@ class MockH2DTransferExecutor : public H2DTransferExecutor {
 
  private:
   xla::ifrt::Client* client_;
-  xla::ifrt::DeviceListRef device_list_;
   tsl::thread::ThreadPool* thread_pool_;
-};
-
-class MockH2DTransferExecutorFactory : public H2DTransferExecutorFactory {
- public:
-  absl::StatusOr<std::unique_ptr<H2DTransferExecutor>> Create(
-      xla::ifrt::Client* client,
-      xla::ifrt::DeviceListRef device_list,
-      tsl::thread::ThreadPool* thread_pool) override {
-    return std::make_unique<MockH2DTransferExecutor>(
-        std::move(client), std::move(device_list), thread_pool);
-  }
 };
 
 class MockErrorH2DTransferExecutor : public H2DTransferExecutor {
  public:
-  explicit MockErrorH2DTransferExecutor(
-      xla::ifrt::Client* /*client*/,
-      xla::ifrt::DeviceListRef /*device_list*/,
-      tsl::thread::ThreadPool* /*thread_pool*/) {}
-
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const xla_serving::HostBuffer> inputs,
       absl::Span<const xla::ifrt::ShardingRef> input_shardings) const override {
     return absl::InternalError("Simulated Arena Transfer Failure");
-  }
-};
-
-class MockErrorH2DTransferExecutorFactory : public H2DTransferExecutorFactory {
- public:
-  absl::StatusOr<std::unique_ptr<H2DTransferExecutor>> Create(
-      xla::ifrt::Client* client,
-      xla::ifrt::DeviceListRef device_list,
-      tsl::thread::ThreadPool* thread_pool) override {
-    return std::make_unique<MockErrorH2DTransferExecutor>(
-        std::move(client), std::move(device_list), thread_pool);
   }
 };
 
@@ -626,9 +595,10 @@ TEST_P(StableHloRunnerExecuteTest, Execute) {
     compile_options.emplace(GetCompileOptions(params.assigned_devices,
                                               params.use_shardy_partitioner));
   }
-  std::unique_ptr<H2DTransferExecutorFactory> h2d_factory;
+  std::unique_ptr<H2DTransferExecutor> h2d_executor;
   if (params.use_arena_transfer) {
-    h2d_factory = std::make_unique<MockH2DTransferExecutorFactory>();
+    h2d_executor = std::make_unique<MockH2DTransferExecutor>(ifrt_client.get(),
+                                                             thread_pool.get());
   }
 
   tsl::monitoring::testing::CellReader<int64_t> input_transfer_counter(
@@ -642,7 +612,7 @@ TEST_P(StableHloRunnerExecuteTest, Execute) {
           &ifrt_loaded_variable_registry, {},
           /*compilation_environment_proto=*/nullptr, thread_pool.get(),
           /*optimizer=*/nullptr, params.assigned_devices,
-          /*serving_core_selector=*/nullptr, std::move(h2d_factory)));
+          /*serving_core_selector=*/nullptr, h2d_executor.get()));
 
   TF_ASSERT_OK_AND_ASSIGN(
       std::vector<xla::ifrt::Device*> assigned_ifrt_devices,
@@ -1199,10 +1169,11 @@ TEST_P(StableHloRunnerWithCoreSelectionTest, CoreSelection) {
   auto serving_core_selector = std::make_unique<ServingCoreSelector>(
       device_selector.get(), ifrt_client->addressable_device_count(),
       /*record_core_selection_by_fingerprint=*/true);
-  std::unique_ptr<H2DTransferExecutorFactory> h2d_factory;
+  std::unique_ptr<H2DTransferExecutor> h2d_executor;
   bool use_arena_transfer = std::get<1>(GetParam());
   if (use_arena_transfer) {
-    h2d_factory = std::make_unique<MockH2DTransferExecutorFactory>();
+    h2d_executor = std::make_unique<MockH2DTransferExecutor>(ifrt_client.get(),
+                                                             thread_pool.get());
   }
 
   tsl::monitoring::testing::CellReader<int64_t> input_transfer_counter(
@@ -1217,7 +1188,7 @@ TEST_P(StableHloRunnerWithCoreSelectionTest, CoreSelection) {
           /*compilation_environment_proto=*/nullptr, thread_pool.get(),
           /*optimizer=*/nullptr, assigned_devices,
           /*serving_core_selector=*/serving_core_selector.get(),
-          std::move(h2d_factory)));
+          h2d_executor.get()));
   const auto input_data = {
       AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0}, xla::ifrt::Shape({2, 2})),
       AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,
@@ -1321,11 +1292,12 @@ TEST_P(StableHloRunnerConcurrentExecuteTest, ConcurrentRuns) {
   if (use_xla_options_from_model) {
     compile_options = GetCompileOptions(assigned_devices);
   }
-  std::unique_ptr<H2DTransferExecutorFactory> h2d_factory;
+  std::unique_ptr<H2DTransferExecutor> h2d_executor;
   bool use_arena_transfer = std::get<1>(GetParam());
   // Use arena transfer if true
   if (use_arena_transfer) {
-    h2d_factory = std::make_unique<MockH2DTransferExecutorFactory>();
+    h2d_executor = std::make_unique<MockH2DTransferExecutor>(ifrt_client.get(),
+                                                             thread_pool.get());
   }
 
   tsl::monitoring::testing::CellReader<int64_t> input_transfer_counter(
@@ -1339,7 +1311,7 @@ TEST_P(StableHloRunnerConcurrentExecuteTest, ConcurrentRuns) {
           &ifrt_loaded_variable_registry, {},
           /*compilation_environment_proto=*/nullptr, thread_pool.get(),
           /*optimizer=*/nullptr, assigned_devices,
-          /*serving_core_selector=*/nullptr, std::move(h2d_factory)));
+          /*serving_core_selector=*/nullptr, h2d_executor.get()));
 
   auto [promise1, future1] = tsl::MakePromise<>();
 
@@ -1436,6 +1408,7 @@ TEST(StableHloRunnerTest, ArenaTransferFailure) {
   auto thread_pool = std::make_unique<tsl::thread::ThreadPool>(
       tsl::Env::Default(), tsl::ThreadOptions(), "IfrtWorkerThreadPool", 16);
 
+  MockErrorH2DTransferExecutor error_h2d_executor;
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<StableHloRunner> runner,
       StableHloRunner::Create(
@@ -1445,8 +1418,7 @@ TEST(StableHloRunnerTest, ArenaTransferFailure) {
           &ifrt_loaded_variable_registry, {},
           /*compilation_environment_proto=*/nullptr, thread_pool.get(),
           /*optimizer=*/nullptr, assigned_devices,
-          /*serving_core_selector=*/nullptr,
-          std::make_unique<MockErrorH2DTransferExecutorFactory>()));
+          /*serving_core_selector=*/nullptr, &error_h2d_executor));
 
   const auto input_data = {
       AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0}, xla::ifrt::Shape({2, 2})),

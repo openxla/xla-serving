@@ -210,13 +210,12 @@ cc_test(
 cc_library(
     name = "h2d_transfer_executor",
     hdrs = ["h2d_transfer_executor.h"],
-    visibility = ["//visibility:private"],
+    visibility = [":core_users"],
     deps = [
         ":host_buffer",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/types:span",
         "@xla//xla/python/ifrt",
-        "@xla//xla/tsl/platform:env",
     ],
 )
 
@@ -439,6 +438,7 @@ cc_library(
         "@xla//xla/tsl/platform:statusor",
         "@xla_serving//runtime/core/streaming",
         "@xla_serving//runtime/core/streaming:utils",
+        "@xla_serving//runtime/interpreter:manifest_utils",
         "@xla_serving//runtime/libs/ifrt:executable_build_utils",
         "@xla_serving//runtime/libs/ifrt/persistent_compilation_cache:ifrt_persistent_compilation_cache",
         "@xla_serving//runtime/libs/ifrt/serving_core_selector",
@@ -1186,7 +1186,7 @@ cc_library(
     name = "arena_h2d_transfer_executor",
     srcs = ["arena_h2d_transfer_executor.cc"],
     hdrs = ["arena_h2d_transfer_executor.h"],
-    visibility = ["@xla_serving//runtime:__subpackages__"],
+    visibility = [":core_users"],
     deps = [
         ":h2d_transfer_executor",
         ":host_buffer",

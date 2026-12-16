@@ -27,7 +27,6 @@
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "xla/python/ifrt/array.h"  // from @xla
 #include "xla/python/ifrt/client.h"  // from @xla
-#include "xla/python/ifrt/device_list.h"  // from @xla
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/python/pjrt_ifrt/pjrt_client.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
@@ -43,7 +42,6 @@ class BatchedH2DTransferExecutor : public H2DTransferExecutor {
 
   static absl::StatusOr<std::unique_ptr<H2DTransferExecutor>> Create(
       xla::ifrt::Client* client,
-      xla::ifrt::DeviceListRef device_list,
       tsl::thread::ThreadPool* absl_nonnull thread_pool, Options options);
 
   ~BatchedH2DTransferExecutor() override = default;
@@ -54,31 +52,12 @@ class BatchedH2DTransferExecutor : public H2DTransferExecutor {
 
  private:
   BatchedH2DTransferExecutor(xla::ifrt::PjRtCompatibleClient* client,
-                             xla::ifrt::DeviceListRef device_list,
                              tsl::thread::ThreadPool* absl_nonnull thread_pool,
                              Options options);
 
   xla::ifrt::PjRtCompatibleClient* client_;  // Not owned.
-  xla::ifrt::DeviceListRef device_list_;
   tsl::thread::ThreadPool* absl_nonnull thread_pool_;  // Not owned.
   Options options_;
-};
-
-class BatchedH2DTransferExecutorFactory : public H2DTransferExecutorFactory {
- public:
-  explicit BatchedH2DTransferExecutorFactory(
-      BatchedH2DTransferExecutor::Options options = {})
-      : options_(std::move(options)) {}
-
-  ~BatchedH2DTransferExecutorFactory() override = default;
-
-  absl::StatusOr<std::unique_ptr<H2DTransferExecutor>> Create(
-      xla::ifrt::Client* client,
-      xla::ifrt::DeviceListRef device_list,
-      tsl::thread::ThreadPool* absl_nonnull thread_pool) override;
-
- private:
-  BatchedH2DTransferExecutor::Options options_;
 };
 
 }  // namespace xla_serving

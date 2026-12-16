@@ -36,6 +36,7 @@
 #include "protos/manifest.pb.h"  // from @xla_serving
 #include "protos/orchestration.pb.h"  // from @xla_serving
 #include "runtime/core/flat_signature.h"  // from @xla_serving
+#include "runtime/core/h2d_transfer_executor.h"  // from @xla_serving
 #include "runtime/core/ifrt_loaded_variable_registry.h"  // from @xla_serving
 #include "runtime/core/stablehlo.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
@@ -302,7 +303,8 @@ class Interpreter {
           nullptr,
       const xla_saved_model_orchestration::NamedTensorTypeList* named_outputs =
           nullptr,
-      const std::string& platform_name = "");
+      const std::string& platform_name = "",
+      H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr);
 
   // Loads the weights from the model.
   // Args:

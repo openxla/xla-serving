@@ -27,6 +27,7 @@
 #include "absl/types/span.h"  // from @abseil-cpp
 #include "runtime/core/allocator.h"  // from @xla_serving
 #include "runtime/core/default_allocator.h"  // from @xla_serving
+#include "runtime/core/h2d_transfer_executor.h"  // from @xla_serving
 #include "runtime/core/ifrt_loaded_variable_registry.h"  // from @xla_serving
 #include "runtime/core/loaded_stablehlo.h"  // from @xla_serving
 #include "runtime/core/stablehlo.h"  // from @xla_serving
@@ -60,8 +61,7 @@ class StableHloRunner : public StableHloRunnerBase {
       StablehloOptimizer* absl_nullable optimizer,
       absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices,
       ServingCoreSelector* absl_nullable serving_core_selector,
-      std::unique_ptr<H2DTransferExecutorFactory>
-          h2d_transfer_executor_factory = nullptr,
+      H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr,
       std::optional<int64_t> callback_id = std::nullopt,
       Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance());
 
@@ -89,7 +89,7 @@ class StableHloRunner : public StableHloRunnerBase {
       StablehloOptimizer* absl_nullable optimizer,
       absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices,
       ServingCoreSelector* absl_nullable serving_core_selector,
-      std::unique_ptr<H2DTransferExecutorFactory> h2d_transfer_executor_factory,
+      H2DTransferExecutor* absl_nullable h2d_transfer_executor,
       std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator);
 
   // Looks up the executable bundle in the cache, uses the shapes of the
