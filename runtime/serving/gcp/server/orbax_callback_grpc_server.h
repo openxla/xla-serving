@@ -22,10 +22,12 @@
 #include <utility>
 
 #include "absl/base/nullability.h"  // from @abseil-cpp
+#include "absl/base/thread_annotations.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
+#include "absl/synchronization/mutex.h"  // from @abseil-cpp
 #include "include/grpcpp/server_context.h"  // from @grpc
 #include "include/grpcpp/support/server_callback.h"  // from @grpc
 #include "protos/grpc/get_model_metadata.pb.h"  // from @xla_serving
@@ -131,6 +133,23 @@ class OrbaxCallbackGrpcServer final
   static std::unique_ptr<OrbaxCallbackGrpcServer> CreateForTesting(
       absl::flat_hash_map<std::string, std::unique_ptr<ModelEntry>> models);
 
+  // Dynamically reloads models to match `config` using a two-pass per-model
+  // swap strategy.
+  //
+  // Validates `config` up front before mutating any state. Models whose full
+  // `ModelConfig` proto is unchanged (normalizing omitted `version` to the
+  // currently serving version) are reused without reloading. Pass 1 loads,
+  // optionally warms up, and immediately swaps each added or updated model
+  // outside `models_mutex_` (dropping the retired `ModelEntry` off-lock to
+  // target best-effort N + 1 accelerator memory residency). When `version` is
+  // explicitly specified, updating an existing model's config requires a new
+  // version distinct from the currently serving version; when `version` is
+  // omitted, config updates auto-increment `current_version + 1`. Pass 2 erases
+  // removed models only after Pass 1 succeeds. On a Pass 1 failure,
+  // already-swapped models remain live on their new versions while failed and
+  // removed models stay on their existing versions for automatic retry.
+  absl::Status ReloadConfig(const ModelServerConfig& config)
+      ABSL_LOCKS_EXCLUDED(reload_mutex_, models_mutex_);
   // Handles the GetModelMetadata RPC.
   grpc::ServerUnaryReactor* GetModelMetadata(
       grpc::CallbackServerContext* context,
@@ -176,15 +195,30 @@ class OrbaxCallbackGrpcServer final
   std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool_;
   OrbaxCallbackGrpcServerOptions options_;
   std::string orbax_platform_;
+  // Serializes `ReloadConfig()` calls so at most one config reload runs at a
+  // time across off-lock model loading and warmup. `Predict()` and
+  // `GetModelMetadata()` never touch `reload_mutex_`.
+  // Lock ordering: whenever both locks are acquired, `reload_mutex_` must be
+  // acquired before `models_mutex_` (never the reverse).
+  absl::Mutex reload_mutex_;
+  // Exclusive mutex guarding `models_`. Critical sections are brief (~20-100
+  // ns): serving RPCs (`Predict`, `GetModelMetadata`) acquire it solely to copy
+  // `std::shared_ptr<ModelEntry>` (never held during inference, loading, or
+  // warmup), and `ReloadConfig()` acquires it briefly to snapshot metadata and
+  // perform per-model swaps or Pass 2 removals.
+  absl::Mutex models_mutex_;
   // Declared immediately before `models_` so `~OrbaxCallbackGrpcServer`
   // destroys `models_` first, then joins the cleanup thread to drain all
   // deferred `ModelEntry` deletions before tearing down the worker pools,
   // `host_allocator_`, and `client_`.
   std::unique_ptr<tsl::thread::ThreadPool> model_cleanup_thread_pool_;
-  ModelMap models_;
+  ModelMap models_ ABSL_GUARDED_BY(models_mutex_);
 
   absl_nonnull std::shared_ptr<ModelEntry> MakeModelEntry(
       absl_nonnull std::unique_ptr<ModelEntry> entry);
+
+  absl::Status ReloadConfigInternal(const ModelServerConfig& config)
+      ABSL_LOCKS_EXCLUDED(reload_mutex_, models_mutex_);
 
   absl::StatusOr<std::shared_ptr<ModelEntry>> LoadModel(
       const ModelConfig& model_config, int64_t model_version);
