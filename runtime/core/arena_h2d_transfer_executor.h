@@ -54,6 +54,15 @@ class ArenaH2DTransferExecutor : public H2DTransferExecutor {
     // as the optimal cutoff depends on backend and workload benchmarks.
     int64_t individual_transfer_threshold_in_bytes =
         std::numeric_limits<int64_t>::max();
+    // If true, creates each arena-transferred input as an
+    // `xla::UndonatableCommonPjRtBuffer` instead of a regular buffer from
+    // `CommonPjRtClient::DefineBuffer`. These buffers skip hold and
+    // usage-event tracking, and destroying them only drops a reference, which
+    // reduces per-input overhead around execution. The resulting inputs must
+    // not be donated, and they do not support host readbacks or copies
+    // (`ToLiteral`, `CopyRawToHost`, `CopyToMemorySpace`) or `Bitcast`. Inputs
+    // that fall back to `MakeArrayFromHostBuffer` are not affected.
+    bool use_undonatable_buffers = false;
   };
 
   // Creates an ArenaH2DTransferExecutor if `client` supports arena-based

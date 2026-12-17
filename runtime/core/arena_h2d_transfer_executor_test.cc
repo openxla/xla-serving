@@ -26,6 +26,7 @@
 #include "absl/container/inlined_vector.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/status_matchers.h"  // from @abseil-cpp
+#include "absl/strings/string_view.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
 #include "runtime/core/h2d_transfer_executor.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
@@ -33,12 +34,20 @@
 #include "runtime/core/host_buffer_test_utils.h"  // from @xla_serving
 #include "runtime/core/sharding_utils.h"  // from @xla_serving
 #include "xla/array.h"  // from @xla
+#include "xla/hlo/builder/xla_computation.h"  // from @xla
+#include "xla/hlo/ir/hlo_module.h"  // from @xla
 #include "xla/hlo/ir/hlo_sharding.h"  // from @xla
 #include "xla/hlo/ir/tile_assignment.h"  // from @xla
+#include "xla/hlo/parser/hlo_parser.h"  // from @xla
+#include "xla/literal.h"  // from @xla
+#include "xla/literal_util.h"  // from @xla
 #include "xla/pjrt/common_pjrt_client.h"  // from @xla
 #include "xla/pjrt/host_memory_allocator.h"  // from @xla
+#include "xla/pjrt/pjrt_client.h"  // from @xla
 #include "xla/pjrt/pjrt_compiler.h"  // from @xla
+#include "xla/pjrt/pjrt_executable.h"  // from @xla
 #include "xla/pjrt/raw_pjrt_client.h"  // from @xla
+#include "xla/pjrt/undonatable_common_pjrt_buffer.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
 #include "xla/python/ifrt/client.h"  // from @xla
 #include "xla/python/ifrt/device.h"  // from @xla
@@ -50,9 +59,11 @@
 #include "xla/python/ifrt/shape.h"  // from @xla
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/python/ifrt/test_util.h"  // from @xla
+#include "xla/python/pjrt_ifrt/pjrt_array.h"  // from @xla
 #include "xla/python/pjrt_ifrt/pjrt_client.h"  // from @xla
 #include "xla/python/pjrt_ifrt/pjrt_device.h"  // from @xla
 #include "xla/python/pjrt_ifrt/xla_sharding.h"  // from @xla
+#include "xla/service/device_assignment.h"  // from @xla
 #include "xla/tsl/platform/env.h"  // from @xla
 #include "xla/tsl/platform/statusor.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
@@ -1431,6 +1442,96 @@ TEST_F(ArenaH2DTransferExecutorTest,
                                         {single_device_sharding,
                                          opaque_sharding}),
               StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+// Transfers one coalesced and one individually transferred input as
+// undonatable buffers, then runs a program on them to check that execution
+// accepts these buffers and reads the transferred data.
+TEST_F(ArenaH2DTransferExecutorTest, UndonatableBuffersCanBeExecuted) {
+  xla::ifrt::PjRtCompatibleClient* pjrt_client =
+      xla::ifrt::dyn_cast_or_null<xla::ifrt::PjRtCompatibleClient>(
+          client_.get());
+  ASSERT_NE(pjrt_client, nullptr);
+  xla::ifrt::Device* device = device_list_->devices()[0];
+  xla::ifrt::PjRtCompatibleDevice* pjrt_device =
+      xla::ifrt::dyn_cast_or_null<xla::ifrt::PjRtCompatibleDevice>(device);
+  ASSERT_NE(pjrt_device, nullptr);
+
+  ArenaH2DTransferExecutor::Options options;
+  // Coalesces `small` (<= 512B on device even with TPU tiling) and transfers
+  // `large` (4 KB) individually.
+  options.individual_transfer_threshold_in_bytes = 1024;
+  options.use_undonatable_buffers = true;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<H2DTransferExecutor> executor,
+                          ArenaH2DTransferExecutor::Create(
+                              client_.get(), thread_pool_.get(), options));
+
+  xla::ifrt::ShardingRef sharding =
+      xla::ifrt::SingleDeviceSharding::Create(device, xla::ifrt::MemoryKind());
+  HostBuffer small =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f}, xla::ifrt::Shape({4}));
+  std::vector<float> large_vec(1024);
+  std::iota(large_vec.begin(), large_vec.end(), 0.0f);
+  HostBuffer large = AsHostBuffer<float>(large_vec, xla::ifrt::Shape({1024}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla::ifrt::ArrayRef> results,
+      executor->ExecuteTransfer({small, large}, {sharding, sharding}));
+  ASSERT_EQ(results.size(), 2);
+
+  std::vector<xla::PjRtBuffer*> args;
+  for (const xla::ifrt::ArrayRef& result : results) {
+    auto* array = xla::ifrt::dyn_cast<xla::ifrt::PjRtArray>(result.get());
+    ASSERT_NE(array, nullptr);
+    ASSERT_EQ(array->pjrt_buffers().size(), 1);
+    xla::PjRtBuffer* buffer = array->pjrt_buffers()[0].get();
+    EXPECT_NE(dynamic_cast<xla::UndonatableCommonPjRtBuffer*>(buffer), nullptr);
+    args.push_back(buffer);
+  }
+
+  constexpr absl::string_view kAddOneHlo = R"hlo(
+HloModule add_one
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[1024] parameter(1)
+  one = f32[] constant(1)
+  b0 = f32[4] broadcast(one), dimensions={}
+  b1 = f32[1024] broadcast(one), dimensions={}
+  r0 = f32[4] add(p0, b0)
+  r1 = f32[1024] add(p1, b1)
+  ROOT t = (f32[4], f32[1024]) tuple(r0, r1)
+}
+)hlo";
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> module,
+                          xla::ParseAndReturnUnverifiedModule(kAddOneHlo));
+  xla::XlaComputation computation(module->ToProto());
+  xla::CompileOptions compile_options;
+  xla::DeviceAssignment device_assignment(/*replica_count=*/1,
+                                          /*computation_count=*/1);
+  device_assignment(0, 0) =
+      pjrt_device->pjrt_device()->global_device_id().value();
+  compile_options.executable_build_options.set_num_replicas(1)
+      .set_num_partitions(1)
+      .set_device_assignment(device_assignment);
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtLoadedExecutable> executable,
+                          pjrt_client->pjrt_client()->CompileAndLoad(
+                              computation, std::move(compile_options)));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>> outputs,
+      executable->Execute({args}, xla::ExecuteOptions()));
+  ASSERT_EQ(outputs.size(), 1);
+  ASSERT_EQ(outputs[0].size(), 2);
+
+  std::vector<float> expected_large(large_vec.size());
+  std::iota(expected_large.begin(), expected_large.end(), 1.0f);
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> small_out,
+                          outputs[0][0]->ToLiteral().Await());
+  EXPECT_EQ(*small_out,
+            xla::LiteralUtil::CreateR1<float>({2.0f, 3.0f, 4.0f, 5.0f}));
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> large_out,
+                          outputs[0][1]->ToLiteral().Await());
+  EXPECT_EQ(*large_out, xla::LiteralUtil::CreateR1<float>(expected_large));
 }
 
 }  // namespace

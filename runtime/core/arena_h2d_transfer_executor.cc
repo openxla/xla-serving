@@ -23,6 +23,7 @@
 
 #include "absl/base/nullability.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
+#include "absl/container/inlined_vector.h"  // from @abseil-cpp
 #include "absl/memory/memory.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
@@ -40,6 +41,7 @@
 #include "xla/pjrt/pjrt_layout.h"  // from @xla
 #include "xla/pjrt/raw_buffer.h"  // from @xla
 #include "xla/pjrt/raw_pjrt_client.h"  // from @xla
+#include "xla/pjrt/undonatable_common_pjrt_buffer.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
 #include "xla/python/ifrt/client.h"  // from @xla
 #include "xla/python/ifrt/device.h"  // from @xla
@@ -328,6 +330,29 @@ absl::StatusOr<xla::HostMemoryAllocator::OwnedPtr> AllocateHostBuffer(
   return host_buffer;
 }
 
+// Wraps `raw_buffer`, defined by `definition_events`, as the `PjRtBuffer` of a
+// transferred input. Returns an `xla::UndonatableCommonPjRtBuffer` if
+// `use_undonatable_buffers` is true, and a regular buffer from
+// `CommonPjRtClient::DefineBuffer` otherwise.
+absl::StatusOr<std::shared_ptr<xla::PjRtBuffer>> MakeInputBuffer(
+    xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
+    bool use_undonatable_buffers, xla::Shape on_device_shape,
+    xla::PjRtMemorySpace* absl_nonnull memory_space,
+    xla::PjRtRawBufferRef raw_buffer,
+    absl::InlinedVector<xla::PjRtDeviceEventRef, 2> definition_events) {
+  if (use_undonatable_buffers) {
+    return std::make_shared<xla::UndonatableCommonPjRtBuffer>(
+        std::make_shared<const xla::Shape>(std::move(on_device_shape)),
+        std::move(raw_buffer), std::move(definition_events), memory_space);
+  }
+  TF_ASSIGN_OR_RETURN(
+      std::unique_ptr<xla::PjRtBuffer> buffer,
+      common_pjrt_client->DefineBuffer(std::move(on_device_shape), memory_space,
+                                       std::move(raw_buffer),
+                                       std::move(definition_events)));
+  return std::shared_ptr<xla::PjRtBuffer>(std::move(buffer));
+}
+
 // Allocates a single device arena on `pjrt_device`, coalesces entries up to
 // `individual_transfer_threshold_in_bytes` through a shared host arena into a
 // single H2D transfer, transfers larger entries individually into their aligned
@@ -337,7 +362,7 @@ TransferEntriesToDevice(
     xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
     xla::HostMemoryAllocator* absl_nonnull host_memory_allocator,
     size_t arena_alignment, int64_t individual_transfer_threshold_in_bytes,
-    xla::PjRtDevice* absl_nonnull pjrt_device,
+    bool use_undonatable_buffers, xla::PjRtDevice* absl_nonnull pjrt_device,
     std::vector<DeviceArenaEntry> entries) {
   TF_ASSIGN_OR_RETURN(xla::PjRtMemorySpace * memory_space,
                       pjrt_device->default_memory_space());
@@ -423,11 +448,11 @@ TransferEntriesToDevice(
     for (size_t i = 0; i < coalesced_indices.size(); ++i) {
       const size_t entry_idx = coalesced_indices[i];
       TF_ASSIGN_OR_RETURN(
-          std::unique_ptr<xla::PjRtBuffer> buffer,
-          common_pjrt_client->DefineBuffer(
-              std::move(entries[entry_idx].on_device_shape), memory_space,
-              std::move(raw_buffers[i]), {copy_to_device_event}));
-      result[entry_idx] = std::shared_ptr<xla::PjRtBuffer>(std::move(buffer));
+          result[entry_idx],
+          MakeInputBuffer(common_pjrt_client, use_undonatable_buffers,
+                          std::move(entries[entry_idx].on_device_shape),
+                          memory_space, std::move(raw_buffers[i]),
+                          {copy_to_device_event}));
     }
   }
 
@@ -452,11 +477,10 @@ TransferEntriesToDevice(
             [source_buffer = entry.source_buffer]() {}, entry.on_device_shape,
             sliced_buffer));
     TF_ASSIGN_OR_RETURN(
-        std::unique_ptr<xla::PjRtBuffer> buffer,
-        common_pjrt_client->DefineBuffer(
-            std::move(entry.on_device_shape), memory_space,
-            std::move(sliced_buffer), {std::move(copy_event)}));
-    result[entry_idx] = std::shared_ptr<xla::PjRtBuffer>(std::move(buffer));
+        result[entry_idx],
+        MakeInputBuffer(common_pjrt_client, use_undonatable_buffers,
+                        std::move(entry.on_device_shape), memory_space,
+                        std::move(sliced_buffer), {std::move(copy_event)}));
   }
   return result;
 }
@@ -587,10 +611,11 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
   for (auto& [pjrt_device, batch] : batches_by_device) {
     TF_ASSIGN_OR_RETURN(
         std::vector<std::shared_ptr<xla::PjRtBuffer>> device_buffers,
-        TransferEntriesToDevice(
-            common_pjrt_client_, host_memory_allocator_, arena_alignment_,
-            options_.individual_transfer_threshold_in_bytes, pjrt_device,
-            std::move(batch.entries)));
+        TransferEntriesToDevice(common_pjrt_client_, host_memory_allocator_,
+                                arena_alignment_,
+                                options_.individual_transfer_threshold_in_bytes,
+                                options_.use_undonatable_buffers, pjrt_device,
+                                std::move(batch.entries)));
     for (size_t b = 0; b < device_buffers.size(); ++b) {
       const OutputBufferIndex& output_index = batch.output_indices[b];
       arena_buffers[output_index.input_index][output_index.shard_index] =
