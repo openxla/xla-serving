@@ -38,6 +38,8 @@
 #include "absl/strings/str_cat.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
 #include "absl/synchronization/mutex.h"  // from @abseil-cpp
+#include "absl/synchronization/notification.h"  // from @abseil-cpp
+#include "absl/time/time.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
 #include "llvm/include/llvm/ADT/ArrayRef.h"  // from @llvm-project
 #include "llvm/include/llvm/ADT/STLExtras.h"  // from @llvm-project
@@ -61,6 +63,7 @@
 #include "runtime/core/sharding_utils.h"  // from @xla_serving
 #include "runtime/core/stablehlo.h"  // from @xla_serving
 #include "runtime/core/stablehlo_optimizer.h"  // from @xla_serving
+#include "runtime/core/stablehlo_runner_base.h"  // from @xla_serving
 #include "runtime/core/stablehlo_utils.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "runtime/interpreter/context.h"  // from @xla_serving
@@ -3661,6 +3664,117 @@ TEST_F(StableHloRunnerAotTest, AotCreateDynamicPrunedUserInputFails) {
   EXPECT_THAT(AotStableHloRunner::Create(std::move(options)),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("Expected concrete shape")));
+}
+
+class DestructionNotifyingArray : public xla::ifrt::MockArray {
+ public:
+  explicit DestructionNotifyingArray(absl::Notification* destroyed)
+      : destroyed_(destroyed) {}
+  ~DestructionNotifyingArray() override { destroyed_->Notify(); }
+
+ private:
+  absl::Notification* destroyed_;
+};
+
+class SingleArrayH2DTransferExecutor : public H2DTransferExecutor {
+ public:
+  explicit SingleArrayH2DTransferExecutor(xla::ifrt::ArrayRef array)
+      : array_(std::move(array)) {}
+
+  absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
+      absl::Span<const HostBuffer> inputs,
+      absl::Span<const xla::ifrt::ShardingRef> input_shardings) const override {
+    if (array_ == nullptr) {
+      return absl::FailedPreconditionError(
+          "SingleArrayH2DTransferExecutor can only be invoked once.");
+    }
+    std::vector<xla::ifrt::ArrayRef> result;
+    result.push_back(std::move(array_));
+    return result;
+  }
+
+ private:
+  mutable xla::ifrt::ArrayRef array_;
+};
+
+TEST_F(StableHloRunnerAotTest,
+       ExecuteReleasesInputArraysBeforeExecutionCompletes) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(ifrt_client.get(), {0}));
+
+  absl::Notification input_array_destroyed;
+  SingleArrayH2DTransferExecutor h2d_executor(
+      tsl::MakeRef<::testing::NiceMock<DestructionNotifyingArray>>(
+          &input_array_destroyed));
+  xla::ifrt::ArrayRef output_array =
+      tsl::MakeRef<::testing::NiceMock<xla::ifrt::MockArray>>();
+
+  auto [status_promise, status_future] = tsl::MakePromise<>();
+  auto mock_exec =
+      std::make_unique<::testing::NiceMock<xla::ifrt::MockLoadedExecutable>>();
+  ON_CALL(*mock_exec, client()).WillByDefault(Return(ifrt_client.get()));
+  ON_CALL(*mock_exec, name()).WillByDefault(Return("mock_exec"));
+  ON_CALL(*mock_exec, devices()).WillByDefault(Return(device_list));
+  EXPECT_CALL(*mock_exec, Execute(_, _, _))
+      .WillOnce([status_future = std::move(status_future),
+                 output_array = std::move(output_array)](
+                    absl::Span<xla::ifrt::ArrayRef> args,
+                    const xla::ifrt::LoadedExecutable::ExecuteOptions& options,
+                    std::optional<xla::ifrt::DeviceListRef> devices) mutable {
+        xla::ifrt::LoadedExecutable::ExecuteResult result;
+        result.status = std::move(status_future);
+        result.outputs = {std::move(output_array)};
+        return result;
+      });
+
+  ArgSpec arg_spec{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                   .shape = ArgShape({2, 2}),
+                   .ifrt_shape = xla::ifrt::Shape({2, 2}),
+                   .sharding = xla::HloSharding::Replicate()};
+  std::vector<xla::ifrt::LoadedExecutableRef> executables;
+  executables.push_back(xla::ifrt::LoadedExecutableRef(std::move(mock_exec)));
+  StableHloRunnerAotOptions options{
+      .base_options = {
+          .client = ifrt_client,
+          .thread_pool = thread_pool.get(),
+          .ifrt_loaded_variable_registry = &ifrt_loaded_variable_registry,
+          .weights = {},
+          .assigned_devices = assigned_devices,
+          .h2d_transfer_executor = &h2d_executor,
+      },
+      .executables = std::move(executables),
+      .stablehlo = CreateMockStableHloTestHelper(
+          /*module_kept_var_indices=*/{{0}},
+          {StableHloIOSpec{.inputs = {arg_spec}, .outputs = {arg_spec}}},
+          /*num_weights=*/0),
+      .aot_memory_regions = {},
+  };
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<AotStableHloRunner> runner,
+                          AotStableHloRunner::Create(std::move(options)));
+
+  std::vector<xla_serving::Value> values = {xla_serving::Value(
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f}, xla::ifrt::Shape({2, 2})))};
+
+  absl::StatusOr<std::vector<xla_serving::Value>> execute_result;
+  absl::Notification execute_done;
+  thread_pool->Schedule([&]() {
+    execute_result = runner->Execute(
+        values, StableHloRunnerBase::ExecuteOptions::AllDevice(1),
+        RunContext{});
+    execute_done.Notify();
+  });
+
+  // The runner must release its reference to the converted input array as soon
+  // as `ifrt_executable->Execute()` returns, before execution completes.
+  EXPECT_TRUE(
+      input_array_destroyed.WaitForNotificationWithTimeout(absl::Seconds(5)));
+  EXPECT_FALSE(execute_done.HasBeenNotified());
+
+  status_promise.Set(absl::OkStatus());
+  execute_done.WaitForNotification();
+  ASSERT_THAT(execute_result, absl_testing::IsOk());
+  ASSERT_EQ(execute_result->size(), 1);
 }
 
 //===----------------------------------------------------------------------===//

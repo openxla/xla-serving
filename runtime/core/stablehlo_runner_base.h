@@ -59,6 +59,7 @@
 #include "xla/python/ifrt/shape.h"  // from @xla
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/tsl/concurrency/future.h"  // from @xla
+#include "xla/tsl/framework/serving_device_selector.h"  // from @xla
 #include "xla/tsl/lib/monitoring/counter.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
 
@@ -592,6 +593,31 @@ class StableHloRunnerBase {
   friend class StableHloRunnerTestPeer;
 
  private:
+  // State produced while preparing and enqueuing an execution that must stay
+  // alive until completion and output conversion finish. Fields are ordered so
+  // `execution_result` is destroyed before `device_reservation` and
+  // `executable_bundle`.
+  struct EnqueuedExecution {
+    SharedCachedExecutableBundle executable_bundle;
+    tsl::DeviceReservation device_reservation;
+    // NOT OWNED.
+    DataConverter* absl_nonnull data_converter;
+    std::vector<xla::ifrt::ArrayRef> caller_output_arrays;
+    xla::ifrt::LoadedExecutable::ExecuteResult execution_result;
+  };
+
+  // Validates and converts `inputs`, resolves executable and device resources,
+  // and enqueues `ifrt_executable->Execute()`. Temporary input arrays and host
+  // buffer containers live solely in this helper's scope so they are destroyed
+  // as soon as execution is enqueued rather than after D2H. This is safe under
+  // PjRt's `Execute()` contract: once `Execute()` returns, the runtime keeps
+  // argument memory valid until execution finishes (and async H2D paths retain
+  // their own `HostBuffer` references until transfer completion).
+  absl::StatusOr<EnqueuedExecution> EnqueueExecution(
+      absl::Span<const xla_serving::Value> inputs,
+      std::vector<xla::ifrt::ArrayRef> output_arrays,
+      const RunContext& run_context);
+
   // Creates and initializes the `ResourcesPerDeviceList` for the given
   // `device_list`. This structure encapsulates the `DataConverter` (which
   // internally holds the `H2DTransferExecutor`) and the loaded weight arrays

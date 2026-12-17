@@ -1475,14 +1475,14 @@ StableHloRunnerBase::ResolveInputAliasedOutputArrays(
   return caller_provided;
 }
 
-absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
-    absl::Span<const xla_serving::Value> inputs, ExecuteOptions options,
+absl::StatusOr<StableHloRunnerBase::EnqueuedExecution>
+StableHloRunnerBase::EnqueueExecution(
+    absl::Span<const xla_serving::Value> inputs,
+    std::vector<xla::ifrt::ArrayRef> output_arrays,
     const RunContext& run_context) {
-  tsl::profiler::TraceMe trace_me([&]() {
-    return tsl::profiler::TraceMeEncode("StableHloRunner::Execute", {});
-  });
-
-  VLOG(2) << "Start StableHloRunner execution";
+  // Declared first so it is destroyed last on return, wrapping teardown of all
+  // local input array and host buffer containers once emplaced below.
+  std::optional<tsl::profiler::TraceMe> release_trace;
 
   bool has_streaming = model_io_metadata_.has_streaming;
   int64_t expected_num_inputs = model_io_metadata_.num_user_inputs;
@@ -1652,10 +1652,9 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
   // arrays, so they are only collected when there are output arrays to check
   // them against.
   const bool has_caller_output_arrays =
-      absl::c_any_of(options.output_arrays,
-                     [](const xla::ifrt::ArrayRef& array) {
-                       return array != nullptr;
-                     });
+      absl::c_any_of(output_arrays, [](const xla::ifrt::ArrayRef& array) {
+        return array != nullptr;
+      });
   std::vector<std::pair<int, xla::ifrt::ArrayRef>> caller_device_inputs;
 
   for (int i = 0; i < used_input_indices.size(); ++i) {
@@ -1786,17 +1785,17 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
   // results landed in them (see `CheckResultsWrittenInPlace`).
   std::vector<xla::ifrt::ArrayRef> caller_output_arrays;
   if (executable_bundle->num_input_aliased_output > 0) {
-    caller_output_arrays = options.output_arrays;
+    caller_output_arrays = output_arrays;
     TF_ASSIGN_OR_RETURN(
         std::vector<xla::ifrt::ArrayRef> input_aliased_outputs,
         ResolveInputAliasedOutputArrays(*executable_bundle, device_list,
-                                        std::move(options.output_arrays),
+                                        std::move(output_arrays),
                                         caller_device_inputs));
     inputs_with_weights.insert(
         inputs_with_weights.end(),
         std::make_move_iterator(input_aliased_outputs.begin()),
         std::make_move_iterator(input_aliased_outputs.end()));
-  } else if (absl::c_any_of(options.output_arrays,
+  } else if (absl::c_any_of(output_arrays,
                             [](const xla::ifrt::ArrayRef& array) {
                               return array != nullptr;
                             })) {
@@ -1831,33 +1830,62 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
           !executable_bundle->ifrt_executable->devices().has_value()
               ? std::make_optional(data_converter->device_list())
               : std::nullopt));
-  TF_RETURN_IF_ERROR(execution_result.status.Await());
-  TF_RETURN_IF_ERROR(CheckResultsWrittenInPlace(caller_output_arrays,
-                                                execution_result.outputs));
+
+  // Emplace after enqueue so input container teardown (e.g. PjRtBuffer
+  // destructors on many-input models) is traced as this helper returns,
+  // overlapping with device execution rather than running after D2H.
+  release_trace.emplace("ReleaseExecuteInputs", /*level=*/3);
+  return EnqueuedExecution{
+      .executable_bundle = std::move(executable_bundle),
+      .device_reservation = std::move(device_reservation),
+      .data_converter = data_converter,
+      .caller_output_arrays = std::move(caller_output_arrays),
+      .execution_result = std::move(execution_result),
+  };
+}
+
+absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
+    absl::Span<const xla_serving::Value> inputs, ExecuteOptions options,
+    const RunContext& run_context) {
+  tsl::profiler::TraceMe trace_me([&]() {
+    return tsl::profiler::TraceMeEncode("StableHloRunner::Execute", {});
+  });
+
+  VLOG(2) << "Start StableHloRunner execution";
+
+  TF_ASSIGN_OR_RETURN(
+      EnqueuedExecution enqueued,
+      EnqueueExecution(inputs, std::move(options.output_arrays), run_context));
+
+  TF_RETURN_IF_ERROR(enqueued.execution_result.status.Await());
+  TF_RETURN_IF_ERROR(CheckResultsWrittenInPlace(
+      enqueued.caller_output_arrays, enqueued.execution_result.outputs));
 
   std::vector<Placement> placements;
   // Branch 1: Explicit runtime placement overrides.
   // When the caller explicitly supplies `options.placements`, it takes
   // precedence over model manifest declarations.
   if (!options.placements.empty()) {
-    if (options.placements.size() != execution_result.outputs.size()) {
+    if (options.placements.size() != enqueued.execution_result.outputs.size()) {
       return absl::InvalidArgumentError(
-          absl::StrCat("Expected ", execution_result.outputs.size(),
+          absl::StrCat("Expected ", enqueued.execution_result.outputs.size(),
                        " placements, but got ", options.placements.size()));
     }
     placements = std::move(options.placements);
   } else {
     // Branch 2: Manifest-declared placement with default host fallback.
     placements = default_output_placements_;
-    placements.resize(execution_result.outputs.size(), Placement::kHost);
+    placements.resize(enqueued.execution_result.outputs.size(),
+                      Placement::kHost);
   }
 
   // An output the caller gave host memory for goes to the host, whatever was
   // asked for above: that memory is where the caller expects to find it.
   if (!options.output_host_buffers.empty()) {
-    if (options.output_host_buffers.size() != execution_result.outputs.size()) {
+    if (options.output_host_buffers.size() !=
+        enqueued.execution_result.outputs.size()) {
       return absl::InvalidArgumentError(
-          absl::StrCat("Expected ", execution_result.outputs.size(),
+          absl::StrCat("Expected ", enqueued.execution_result.outputs.size(),
                        " output host buffers, but got ",
                        options.output_host_buffers.size()));
     }
@@ -1868,9 +1896,9 @@ absl::StatusOr<std::vector<xla_serving::Value>> StableHloRunnerBase::Execute(
     }
   }
 
-  return data_converter->ConvertOutput(absl::MakeSpan(execution_result.outputs),
-                                       *executable_bundle, placements,
-                                       options.output_host_buffers);
+  return enqueued.data_converter->ConvertOutput(
+      absl::MakeSpan(enqueued.execution_result.outputs),
+      *enqueued.executable_bundle, placements, options.output_host_buffers);
 }
 
 absl::Status StableHloRunnerBase::MarkFullyInitialized() {
