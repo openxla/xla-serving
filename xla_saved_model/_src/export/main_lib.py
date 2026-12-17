@@ -546,6 +546,14 @@ def save(
       serving_configs,
   )
   _validate_save_params(models, serving_configs)
+  if warmup_examples is not None:
+    serving_signatures = {cfg.serving_signature for cfg in serving_configs}
+    for sig in warmup_examples:
+      if sig not in serving_signatures:
+        raise ValueError(
+            f'Warmup example signature {sig!r} does not match any serving'
+            f' config signature: {list(serving_signatures)}'
+        )
 
   save_bundle = XseModelSaveBundle()
   for cfg in serving_configs:
@@ -629,11 +637,4 @@ def save(
   )
 
   if warmup_examples is not None:
-    serving_signatures = {cfg.serving_signature for cfg in serving_configs}
-    for sig in warmup_examples:
-      if sig not in serving_signatures:
-        raise ValueError(
-            f'Warmup example signature {sig!r} does not match any serving'
-            f' config signature: {list(serving_signatures)}'
-        )
     warmup.write_warmup_file(warmup_examples, export_path)
