@@ -22,6 +22,8 @@ from typing import Any
 
 import jax
 from jax import export as jax_export
+from jax.experimental import layout as jax_layout
+from jax.interpreters import partial_eval
 import jax.numpy as jnp
 
 
@@ -59,6 +61,133 @@ def _has_multi_device_sharding(candidates: Sequence[Any]) -> bool:
   )
 
 
+def _has_host_memory_io(
+    candidates: Sequence[Any], avals: Sequence[jax.core.ShapedArray]
+) -> bool:
+  """Returns True if any candidate sharding or aval uses host memory."""
+  return any(
+      s is jax.memory.Space.Host
+      or (
+          isinstance(s, jax.sharding.Sharding)
+          and s.memory_kind == "pinned_host"
+      )
+      for s in candidates
+  ) or any(
+      getattr(aval, "memory_space", None) == jax.memory.Space.Host
+      for aval in avals
+  )
+
+
+def _has_non_default_array_layout(arr: jax.Array) -> bool:
+  """Returns True if a committed `jax.Array` carries a non-default layout."""
+  if not arr.committed or arr.dtype == jax.dtypes.float0:
+    return False
+  arr_format = getattr(arr, "format", None)
+  layout = getattr(arr_format, "layout", None)
+  if layout is None:
+    return False
+  device = next(iter(arr.sharding.device_set))
+  shard_shape = arr.sharding.shard_shape(arr.shape)
+  default_layout = jax_layout.Layout.from_pjrt_layout(
+      device.client.get_default_layout(arr.dtype, shard_shape, device)
+  )
+  return layout != default_layout
+
+
+def _has_output_layout_constraint(
+    jaxpr: Any, output_indices: Sequence[int] | None = None
+) -> bool:
+  """Returns True if any targeted jaxpr output carries a layout constraint."""
+  target_outvars = (
+      jaxpr.outvars
+      if output_indices is None
+      else [jaxpr.outvars[i] for i in output_indices]
+  )
+  outvar_ids = {id(v) for v in target_outvars}
+  for eqn in jaxpr.eqns:
+    matched = [i for i, v in enumerate(eqn.outvars) if id(v) in outvar_ids]
+    if not matched:
+      continue
+    name = eqn.primitive.name
+    if name in ("layout_constraint", "relayout") or (
+        name == "sharding_constraint" and eqn.params.get("layout") is not None
+    ):
+      return True
+    if name == "jit":
+      sub_out_layouts = eqn.params["out_layouts"]
+      if any(sub_out_layouts[i] is not None for i in matched) or (
+          _has_output_layout_constraint(eqn.params["jaxpr"], matched)
+      ):
+        return True
+    else:
+      for val in eqn.params.values():
+        for candidate in val if isinstance(val, tuple) else (val,):
+          if (
+              hasattr(candidate, "eqns")
+              and hasattr(candidate, "outvars")
+              and _has_output_layout_constraint(candidate)
+          ):
+            return True
+  return False
+
+
+def _has_custom_layout(
+    flat_specs: Sequence[Any],
+    in_layouts: Sequence[Any],
+    out_layouts: Sequence[Any],
+    jaxpr: Any,
+) -> bool:
+  """Returns True if any input or output requests a non-default layout."""
+  return (
+      any(layout is not None for layout in in_layouts)
+      or any(layout is not None for layout in out_layouts)
+      or any(
+          spec.format.layout is not None
+          for spec in flat_specs
+          if isinstance(spec, jax.ShapeDtypeStruct)
+      )
+      or any(
+          _has_non_default_array_layout(spec)
+          for spec in flat_specs
+          if isinstance(spec, jax.Array)
+      )
+      or _has_output_layout_constraint(jaxpr)
+  )
+
+
+def _is_pre_trace_eligible(
+    fun_jax: Callable[..., Any],
+    model_inputs_layout: Sequence[jax_layout.Layout | None] | None,
+) -> bool:
+  """Returns True if `fun_jax` and layout args pass pre-trace safety guards."""
+  if model_inputs_layout and any(
+      layout is not None for layout in model_inputs_layout
+  ):
+    return False
+  # JAX has no public API to read the options `fun_jax` was jitted with.
+  jit_info: Any = getattr(fun_jax, "_jit_info", None)
+  return jit_info is None or not (
+      jit_info.static_argnums
+      or jit_info.static_argnames
+      or jit_info.compiler_options_kvs
+      or jit_info.device is not None
+      or jit_info.backend is not None
+  )
+
+
+def _compute_kept_vars(
+    traced: jax.stages.Traced, num_consts: int
+) -> frozenset[int]:
+  """Returns flat explicit input indices retained after dead-code pruning."""
+  jaxpr = traced.jaxpr
+  _, _, used_inputs = partial_eval.dce_jaxpr_consts(
+      jaxpr, [True] * len(jaxpr.outvars)
+  )
+  return frozenset(
+      i for i, used in enumerate(used_inputs[num_consts:]) if used
+  )
+
+
 def _plan_input_leaf(
     spec: Any,
     aval: jax.core.ShapedArray,
@@ -86,13 +215,14 @@ def _plan_all_inputs(
     in_avals: Sequence[jax.core.ShapedArray],
     *,
     num_weight_leaves: int,
+    eligible_indices: frozenset[int],
     enable_input_r1: bool,
 ) -> tuple[list[tuple[int, ...] | None], list[Any]]:
   """Plans input R1 flattening across all flat input leaves."""
   restored_shapes: list[tuple[int, ...] | None] = []
   updated_specs: list[Any] = []
   for i, (spec, aval) in enumerate(zip(flat_specs, in_avals)):
-    if i >= num_weight_leaves:
+    if i >= num_weight_leaves and i in eligible_indices:
       shape, spec = _plan_input_leaf(
           spec, aval, enable_input_r1=enable_input_r1
       )
@@ -154,6 +284,7 @@ def build_tpu_io_optimization_plan(
     kwargs_spec: dict[str, Any],
     *,
     num_weight_leaves: int = 0,
+    model_inputs_layout: Sequence[jax_layout.Layout | None] | None = None,
     enable_input_r1_optimization: bool = False,
     enable_output_r1_optimization: bool = False,
 ) -> TpuIoOptimizationPlan | None:
@@ -164,6 +295,7 @@ def build_tpu_io_optimization_plan(
     args_spec: Positional input specs used to trace `fun_jax`.
     kwargs_spec: Keyword input specs used to trace `fun_jax`.
     num_weight_leaves: Leading flat weight leaf count (never optimized).
+    model_inputs_layout: Optional explicit layouts; skips optimization if set.
     enable_input_r1_optimization: Whether to flatten rank >= 2 user inputs.
     enable_output_r1_optimization: Whether to flatten rank >= 2 outputs.
 
@@ -171,6 +303,8 @@ def build_tpu_io_optimization_plan(
     A `TpuIoOptimizationPlan` if at least one leaf is optimized, else `None`.
   """
   if not (enable_input_r1_optimization or enable_output_r1_optimization):
+    return None
+  if not _is_pre_trace_eligible(fun_jax, model_inputs_layout):
     return None
   flat_specs, in_tree = jax.tree.flatten((tuple(args_spec), kwargs_spec))
   jitted_fn = (
@@ -185,12 +319,35 @@ def build_tpu_io_optimization_plan(
       *traced_params["in_shardings"],
       *traced_params["out_shardings"],
   )
-  if _has_symbolic_dim(in_avals) or _has_multi_device_sharding(shardings):
+  num_consts = len(traced.jaxpr.in_avals) - len(in_avals)
+  # Public `Traced.donate_argnums` misaligns indices when the trace has
+  # closed-over consts, and `Traced.out_info` turns `Layout.AUTO` into `None`,
+  # so read private `donated_invars` and `out_layouts` from `_params`.
+  donated = traced_params["donated_invars"][num_consts:]
+  if (
+      _has_symbolic_dim(in_avals)
+      or _has_multi_device_sharding(shardings)
+      or _has_host_memory_io(shardings, (*in_avals, *out_avals))
+      or any(donated)
+      or _has_custom_layout(
+          flat_specs,
+          traced_params["in_layouts"][num_consts:],
+          traced_params["out_layouts"],
+          traced.jaxpr,
+      )
+  ):
     return None
+  keep_unused = bool(traced_params["keep_unused"])
+  kept_vars = (
+      frozenset(range(len(in_avals)))
+      if keep_unused
+      else _compute_kept_vars(traced, num_consts)
+  )
   restored_shapes, updated_specs = _plan_all_inputs(
       flat_specs,
       in_avals,
       num_weight_leaves=num_weight_leaves,
+      eligible_indices=kept_vars,
       enable_input_r1=enable_input_r1_optimization,
   )
   out_flags = _plan_all_outputs(
@@ -206,7 +363,7 @@ def build_tpu_io_optimization_plan(
       fun_jax, in_tree, traced.out_tree, restored_shapes, out_flags
   )
   return TpuIoOptimizationPlan(
-      wrapped_fn=jax.jit(wrapped_fn),
+      wrapped_fn=jax.jit(wrapped_fn, keep_unused=keep_unused),
       args_spec=opt_args,
       kwargs_spec=opt_kwargs,
       has_input_optimization=has_in_opt,
