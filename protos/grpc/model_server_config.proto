@@ -25,6 +25,10 @@ message ModelConfig {
 
   // Base path to the model.
   string base_path = 2;
+
+  // Optional non-negative user-specified model version (defaults to 0 when
+  // omitted).
+  optional int64 version = 3;
 }
 
 // Static list of models to be loaded for serving.

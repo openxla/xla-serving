@@ -16,13 +16,12 @@
 #define XLA_SERVING_RUNTIME_SERVING_GCP_SERVER_ORBAX_CALLBACK_GRPC_SERVER_H_
 
 #include <cstddef>
-#if ENABLE_TF == 1
 #include <cstdint>
-#endif
 #include <memory>
 #include <string>
 #include <utility>
 
+#include "absl/base/nullability.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
@@ -85,35 +84,33 @@ class OrbaxCallbackGrpcServer final
 
     : public xla_serving::serving::PredictionService::CallbackService {
  public:
-  struct ModelEntry {
-    std::string name;
-    std::string path;
-    std::unique_ptr<xla_serving::Interpreter> interpreter;
+  class ModelEntry {
+   public:
+    ModelEntry(ModelConfig requested_config, int64_t serving_version,
+               std::unique_ptr<xla_serving::Interpreter> interpreter);
+
+    ModelEntry(const ModelEntry&) = delete;
+    ModelEntry& operator=(const ModelEntry&) = delete;
+
+    const ModelConfig& requested_config() const { return requested_config_; }
+    const std::string& name() const { return requested_config_.name(); }
+    const std::string& base_path() const {
+      return requested_config_.base_path();
+    }
+    int64_t serving_version() const { return serving_version_; }
+    xla_serving::Interpreter& interpreter() const { return *interpreter_; }
+
+   private:
+    const ModelConfig requested_config_;
+    const int64_t serving_version_;
+    const std::unique_ptr<xla_serving::Interpreter> interpreter_;
   };
 
-  OrbaxCallbackGrpcServer(OrbaxCallbackGrpcServer&& other) = default;
-  OrbaxCallbackGrpcServer& operator=(OrbaxCallbackGrpcServer&& other) = default;
+  OrbaxCallbackGrpcServer(OrbaxCallbackGrpcServer&& other) = delete;
+  OrbaxCallbackGrpcServer& operator=(OrbaxCallbackGrpcServer&& other) = delete;
 
   OrbaxCallbackGrpcServer(const OrbaxCallbackGrpcServer&) = delete;
   OrbaxCallbackGrpcServer& operator=(const OrbaxCallbackGrpcServer&) = delete;
-
-  OrbaxCallbackGrpcServer(
-      absl::flat_hash_map<std::string, std::shared_ptr<ModelEntry>> models,
-      std::shared_ptr<xla::ifrt::Client> client,
-      std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool,
-      std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool,
-      std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool,
-      std::unique_ptr<xla_serving::Allocator> host_allocator = nullptr);
-
-  // Backward-compatible constructor for a single model.
-  OrbaxCallbackGrpcServer(
-      absl::string_view model_name,
-      std::unique_ptr<xla_serving::Interpreter> interpreter,
-      std::shared_ptr<xla::ifrt::Client> client,
-      std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool,
-      std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool,
-      std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool,
-      std::unique_ptr<xla_serving::Allocator> host_allocator = nullptr);
 
   // Creates an OrbaxCallbackGrpcServer from a ModelServerConfig.
   static absl::StatusOr<std::unique_ptr<OrbaxCallbackGrpcServer>> Create(
@@ -128,6 +125,12 @@ class OrbaxCallbackGrpcServer final
       const OrbaxCallbackGrpcServerOptions& options =
           OrbaxCallbackGrpcServerOptions());
 
+  // Creates an OrbaxCallbackGrpcServer with pre-built model entries for unit
+  // tests without initializing an IFRT client or thread pools. All entries in
+  // `models` must be non-null.
+  static std::unique_ptr<OrbaxCallbackGrpcServer> CreateForTesting(
+      absl::flat_hash_map<std::string, std::unique_ptr<ModelEntry>> models);
+
   // Handles the GetModelMetadata RPC.
   grpc::ServerUnaryReactor* GetModelMetadata(
       grpc::CallbackServerContext* context,
@@ -141,7 +144,19 @@ class OrbaxCallbackGrpcServer final
       xla_serving::serving::PredictResponse* response) override;
 
  private:
+  using ModelMap =
+      absl::flat_hash_map<std::string, std::shared_ptr<ModelEntry>>;
   static constexpr int kThreadPoolNumThreads = 16;
+
+  // All entries in `models` must be non-null.
+  OrbaxCallbackGrpcServer(
+      absl::flat_hash_map<std::string, std::unique_ptr<ModelEntry>> models,
+      std::shared_ptr<xla::ifrt::Client> client,
+      std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool,
+      std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool,
+      std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool,
+      std::unique_ptr<xla_serving::Allocator> host_allocator,
+      OrbaxCallbackGrpcServerOptions options, std::string orbax_platform);
 
   // `client_` must be declared before the thread pools so that it is destroyed
   // after them. Weight loading (`LoadOrbaxCheckpointTask`) runs asynchronously
@@ -159,7 +174,20 @@ class OrbaxCallbackGrpcServer final
   std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool_;
   std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool_;
   std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool_;
-  absl::flat_hash_map<std::string, std::shared_ptr<ModelEntry>> models_;
+  OrbaxCallbackGrpcServerOptions options_;
+  std::string orbax_platform_;
+  // Declared immediately before `models_` so `~OrbaxCallbackGrpcServer`
+  // destroys `models_` first, then joins the cleanup thread to drain all
+  // deferred `ModelEntry` deletions before tearing down the worker pools,
+  // `host_allocator_`, and `client_`.
+  std::unique_ptr<tsl::thread::ThreadPool> model_cleanup_thread_pool_;
+  ModelMap models_;
+
+  absl_nonnull std::shared_ptr<ModelEntry> MakeModelEntry(
+      absl_nonnull std::unique_ptr<ModelEntry> entry);
+
+  absl::StatusOr<std::shared_ptr<ModelEntry>> LoadModel(
+      const ModelConfig& model_config, int64_t model_version);
 
   absl::Status Warmup(const ModelEntry& model_entry,
                       bool warmup_all_batch_sizes = false);

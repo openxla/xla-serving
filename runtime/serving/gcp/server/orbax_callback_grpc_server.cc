@@ -21,11 +21,14 @@
 #include <string>
 #include <utility>
 
+#include "absl/base/nullability.h"  // from @abseil-cpp
 #include "absl/cleanup/cleanup.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
+#include "absl/container/flat_hash_set.h"  // from @abseil-cpp
 #include "absl/flags/flag.h"  // from @abseil-cpp
 #include "absl/log/check.h"  // from @abseil-cpp
 #include "absl/log/log.h"  // from @abseil-cpp
+#include "absl/memory/memory.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/str_cat.h"  // from @abseil-cpp
@@ -114,6 +117,37 @@ auto* const request_latency_metric = tsl::monitoring::Sampler<3>::New(
      "Request latencies for processed requests in milliseconds.", "model_name",
      "rpc_method", "status"},
     tsl::monitoring::Buckets::Explicit(kRequestLatencyBuckets));
+
+absl::Status ValidateModelServerConfig(const ModelServerConfig& config) {
+  if (!config.has_model_config_list() ||
+      config.model_config_list().configs().empty()) {
+    return absl::InvalidArgumentError(
+        "ModelServerConfig must contain a non-empty model_config_list.");
+  }
+  absl::flat_hash_set<absl::string_view> seen_names;
+  for (const auto& model_config : config.model_config_list().configs()) {
+    if (model_config.name().empty()) {
+      return absl::InvalidArgumentError("ModelConfig name must not be empty.");
+    }
+    if (model_config.base_path().empty()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("ModelConfig base_path must not be empty for model '",
+                       model_config.name(), "'."));
+    }
+    if (model_config.has_version() && model_config.version() < 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("ModelConfig version must be non-negative for model '",
+                       model_config.name(), "', got ", model_config.version(),
+                       "."));
+    }
+    if (!seen_names.insert(model_config.name()).second) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Duplicate model name '", model_config.name(),
+                       "' in ModelServerConfig."));
+    }
+  }
+  return absl::OkStatus();
+}
 
 #if ENABLE_TF == 1
 tensorflow::tfrt_stub::SavedModel::Options GetSavedModelOptions(
@@ -210,55 +244,123 @@ absl::Status ConvertOutputsToResponse(
   return absl::OkStatus();
 }
 
+std::string ToPjrtPlatform(absl::string_view orbax_platform) {
+  if (orbax_platform == "cuda" || orbax_platform == "rocm") {
+    return "gpu";
+  }
+  return std::string(orbax_platform);
+}
+
 }  // namespace
 
+OrbaxCallbackGrpcServer::ModelEntry::ModelEntry(
+    ModelConfig requested_config, int64_t serving_version,
+    std::unique_ptr<xla_serving::Interpreter> interpreter)
+    : requested_config_(std::move(requested_config)),
+      serving_version_(serving_version),
+      interpreter_(std::move(interpreter)) {
+  CHECK(interpreter_ != nullptr);
+}
+
 OrbaxCallbackGrpcServer::OrbaxCallbackGrpcServer(
-    absl::flat_hash_map<std::string, std::shared_ptr<ModelEntry>> models,
+    absl::flat_hash_map<std::string, std::unique_ptr<ModelEntry>> models,
     std::shared_ptr<xla::ifrt::Client> client,
     std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool,
     std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool,
     std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool,
-    std::unique_ptr<xla_serving::Allocator> host_allocator)
+    std::unique_ptr<xla_serving::Allocator> host_allocator,
+    OrbaxCallbackGrpcServerOptions options, std::string orbax_platform)
     : client_(std::move(client)),
       host_allocator_(std::move(host_allocator)),
       execute_worker_thread_pool_(std::move(execute_worker_thread_pool)),
       computation_thread_pool_(std::move(computation_thread_pool)),
       checkpoint_loader_thread_pool_(std::move(checkpoint_loader_thread_pool)),
-      models_(std::move(models)) {}
+      options_(std::move(options)),
+      orbax_platform_(std::move(orbax_platform)),
+      model_cleanup_thread_pool_(std::make_unique<tsl::thread::ThreadPool>(
+          tsl::Env::Default(), tsl::ThreadOptions(),
+          "OrbaxModelCleanupThreadPool", /*num_threads=*/1)) {
+  models_.reserve(models.size());
+  for (auto& [name, entry] : models) {
+    models_[name] = MakeModelEntry(std::move(entry));
+  }
+}
 
-OrbaxCallbackGrpcServer::OrbaxCallbackGrpcServer(
-    absl::string_view model_name, std::unique_ptr<xla_serving::Interpreter> interpreter,
-    std::shared_ptr<xla::ifrt::Client> client,
-    std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool,
-    std::unique_ptr<tsl::thread::ThreadPool> computation_thread_pool,
-    std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool,
-    std::unique_ptr<xla_serving::Allocator> host_allocator)
-    : client_(std::move(client)),
-      host_allocator_(std::move(host_allocator)),
-      execute_worker_thread_pool_(std::move(execute_worker_thread_pool)),
-      computation_thread_pool_(std::move(computation_thread_pool)),
-      checkpoint_loader_thread_pool_(std::move(checkpoint_loader_thread_pool)) {
-  auto entry = std::make_shared<ModelEntry>();
-  entry->name = std::string(model_name);
-  entry->interpreter = std::move(interpreter);
-  models_[entry->name] = std::move(entry);
+std::unique_ptr<OrbaxCallbackGrpcServer>
+OrbaxCallbackGrpcServer::CreateForTesting(
+    absl::flat_hash_map<std::string, std::unique_ptr<ModelEntry>> models) {
+  return absl::WrapUnique(new OrbaxCallbackGrpcServer(
+      std::move(models), /*client=*/nullptr,
+      /*execute_worker_thread_pool=*/nullptr,
+      /*computation_thread_pool=*/nullptr,
+      /*checkpoint_loader_thread_pool=*/nullptr, /*host_allocator=*/nullptr,
+      OrbaxCallbackGrpcServerOptions(), /*orbax_platform=*/""));
+}
+
+absl_nonnull std::shared_ptr<OrbaxCallbackGrpcServer::ModelEntry>
+OrbaxCallbackGrpcServer::MakeModelEntry(
+    absl_nonnull std::unique_ptr<ModelEntry> entry) {
+  CHECK(entry != nullptr);
+  tsl::thread::ThreadPool* cleanup_pool = model_cleanup_thread_pool_.get();
+  // Defer deletion onto `model_cleanup_thread_pool_` so the last in-flight
+  // `Predict` callback never destroys `Interpreter` / `BatchRunnerOp` inline
+  // on a `SharedBatchScheduler` batch thread (which would self-deadlock in
+  // `Queue::CloseAndWaitUntilEmpty`).
+  return std::shared_ptr<ModelEntry>(
+      entry.release(), [cleanup_pool](ModelEntry* ptr) {
+        cleanup_pool->Schedule([ptr]() { delete ptr; });
+      });
+}
+
+absl::StatusOr<std::shared_ptr<OrbaxCallbackGrpcServer::ModelEntry>>
+OrbaxCallbackGrpcServer::LoadModel(const ModelConfig& model_config,
+                                   int64_t model_version) {
+  CHECK(client_ != nullptr);
+  CHECK(!orbax_platform_.empty());
+
+#if ENABLE_TF == 1
+  auto create_options =
+      std::make_unique<xla_serving::TfCompatibleInterpreterCreateOptions>();
+  create_options->tfrt_options.saved_model_options =
+      GetSavedModelOptions(options_);
+#else
+  auto create_options = std::make_unique<xla_serving::InterpreterCreateOptions>();
+#endif
+  create_options->checkpoint_loader_thread_pool =
+      checkpoint_loader_thread_pool_.get();
+  create_options->model_name = model_config.name();
+  create_options->model_version = model_version;
+  create_options->model_path = model_config.base_path();
+  create_options->execute_worker_thread_pool =
+      execute_worker_thread_pool_.get();
+  create_options->ifrt_client = client_;
+  create_options->computation_thread_pool = computation_thread_pool_.get();
+  create_options->platform_name = orbax_platform_;
+  create_options->target_topology_label = options_.target_topology_label;
+  if (host_allocator_ != nullptr) {
+    create_options->allocator = host_allocator_.get();
+    create_options->use_allocator_for_d2h_dest =
+        (ToPjrtPlatform(orbax_platform_) == "gpu" &&
+         options_.gpu_use_pjrt_host_allocator);
+  }
+
+  std::unique_ptr<xla_serving::Interpreter> interpreter;
+  TF_ASSIGN_OR_RETURN(interpreter,
+                      xla_serving::Interpreter::Create(std::move(create_options)));
+
+  auto entry = std::make_unique<ModelEntry>(model_config, model_version,
+                                            std::move(interpreter));
+  return MakeModelEntry(std::move(entry));
 }
 
 absl::StatusOr<std::unique_ptr<OrbaxCallbackGrpcServer>>
 OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
                                 const OrbaxCallbackGrpcServerOptions& options) {
-  if (!config.has_model_config_list() ||
-      config.model_config_list().configs().empty()) {
-    return absl::InvalidArgumentError(
-        "ModelServerConfig must contain a non-empty model_config_list.");
-  }
+  TF_RETURN_IF_ERROR(ValidateModelServerConfig(config));
 
   std::string orbax_platform = absl::GetFlag(FLAGS_orbax_grpc_server_platform);
   LOG(INFO) << "Creating Orbax Server for Orbax platform: " << orbax_platform;
-  std::string pjrt_platform = orbax_platform;
-  if (orbax_platform == "cuda" || orbax_platform == "rocm") {
-    pjrt_platform = "gpu";
-  }
+  std::string pjrt_platform = ToPjrtPlatform(orbax_platform);
 
   LOG(INFO) << "Checking PJRT plugin initialization for PJRT platform: '"
             << pjrt_platform << "'";
@@ -335,69 +437,21 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
     }
   }
 
-  absl::flat_hash_map<std::string, std::shared_ptr<ModelEntry>> models;
-  for (const auto& model_config : config.model_config_list().configs()) {
-    const std::string& model_name = model_config.name();
-    const std::string& model_path = model_config.base_path();
-    if (model_name.empty()) {
-      return absl::InvalidArgumentError("ModelConfig name must not be empty.");
-    }
-    if (model_path.empty()) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("ModelConfig base_path must not be empty for model '",
-                       model_name, "'."));
-    }
-    if (models.contains(model_name)) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "Duplicate model name '", model_name, "' in ModelServerConfig."));
-    }
-
-#if ENABLE_TF == 1
-    auto create_options =
-        std::make_unique<xla_serving::TfCompatibleInterpreterCreateOptions>();
-    create_options->tfrt_options.saved_model_options =
-        GetSavedModelOptions(options);
-#else
-    auto create_options = std::make_unique<xla_serving::InterpreterCreateOptions>();
-#endif
-    create_options->checkpoint_loader_thread_pool =
-        checkpoint_loader_thread_pool.get();
-    create_options->model_name = model_name;
-    // TODO: Support model versioning.
-    create_options->model_version = 0;
-    create_options->model_path = model_path;
-    create_options->execute_worker_thread_pool =
-        execute_worker_thread_pool.get();
-    create_options->ifrt_client = client;
-    create_options->computation_thread_pool = computation_thread_pool.get();
-    create_options->platform_name = orbax_platform;
-    create_options->target_topology_label = options.target_topology_label;
-    if (host_allocator != nullptr) {
-      create_options->allocator = host_allocator.get();
-      create_options->use_allocator_for_d2h_dest =
-          (pjrt_platform == "gpu" && options.gpu_use_pjrt_host_allocator);
-    }
-
-    // TODO: Support loading and warming up models concurrently.
-    std::unique_ptr<xla_serving::Interpreter> interpreter;
-    TF_ASSIGN_OR_RETURN(interpreter,
-                        xla_serving::Interpreter::Create(std::move(create_options)));
-
-    auto entry = std::make_shared<ModelEntry>();
-    entry->name = model_name;
-    entry->path = model_path;
-    entry->interpreter = std::move(interpreter);
-    auto [_, inserted] = models.insert({model_name, std::move(entry)});
-    if (!inserted) {
-      return absl::AlreadyExistsError(absl::StrCat(
-          "Duplicate model name '", model_name, "' in ModelServerConfig."));
-    }
-  }
-
-  auto server = std::make_unique<OrbaxCallbackGrpcServer>(
-      std::move(models), client, std::move(execute_worker_thread_pool),
+  auto server = absl::WrapUnique(new OrbaxCallbackGrpcServer(
+      absl::flat_hash_map<std::string, std::unique_ptr<ModelEntry>>(),
+      std::move(client), std::move(execute_worker_thread_pool),
       std::move(computation_thread_pool),
-      std::move(checkpoint_loader_thread_pool), std::move(host_allocator));
+      std::move(checkpoint_loader_thread_pool), std::move(host_allocator),
+      options, std::move(orbax_platform)));
+
+  for (const auto& model_config : config.model_config_list().configs()) {
+    int64_t model_version =
+        model_config.has_version() ? model_config.version() : 0;
+    // TODO: Support loading and warming up models concurrently.
+    TF_ASSIGN_OR_RETURN(std::shared_ptr<ModelEntry> entry,
+                        server->LoadModel(model_config, model_version));
+    server->models_[model_config.name()] = std::move(entry);
+  }
 
   if (options.warmup_server) {
     for (const auto& model_config : config.model_config_list().configs()) {
@@ -458,22 +512,23 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::Predict(
         ->Add(latency_ms);
   };
 
-  auto it = models_.find(model_name);
-  if (it == models_.end()) {
-    absl::Status status = absl::NotFoundError(
-        absl::StrCat("Model not found: '", model_name, "'"));
+  auto finish_sync = [&](const absl::Status& status,
+                         std::shared_ptr<ModelEntry>& model_entry) {
     record_metrics(status);
+    model_entry.reset();
     reactor->Finish(ToGrpcStatus(status));
     return reactor;
-  }
+  };
 
-  const auto& model_entry = it->second;
-  if (model_entry->interpreter == nullptr) {
-    absl::Status status =
-        absl::FailedPreconditionError("Interpreter not initialized.");
-    record_metrics(status);
-    reactor->Finish(ToGrpcStatus(status));
-    return reactor;
+  std::shared_ptr<ModelEntry> model_entry;
+  if (auto it = models_.find(model_name); it != models_.end()) {
+    model_entry = it->second;
+  }
+  if (model_entry == nullptr) {
+    return finish_sync(
+        absl::NotFoundError(absl::StrCat("Model not found: '", model_name,
+                                         "'")),
+        model_entry);
   }
 
   absl::string_view pipeline_name =
@@ -483,33 +538,28 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::Predict(
   VLOG(1) << "Using pipeline name: '" << pipeline_name << "'";
 
   absl::StatusOr<absl::flat_hash_map<std::string, xla_serving::Value>>
-      input_with_names =
-          PrepareInputs(*request, pipeline_name, model_entry->interpreter.get(),
-                        host_allocator_.get());
+      input_with_names = PrepareInputs(
+          *request, pipeline_name, &model_entry->interpreter(),
+          host_allocator_.get());
   if (!input_with_names.ok()) {
-    record_metrics(input_with_names.status());
-    reactor->Finish(ToGrpcStatus(input_with_names.status()));
-    return reactor;
+    return finish_sync(input_with_names.status(), model_entry);
   }
 
   absl::StatusOr<xla_serving::KernelIODataType> output_data_type =
-      model_entry->interpreter->GetModelOutputDataType(pipeline_name);
+      model_entry->interpreter().GetModelOutputDataType(pipeline_name);
   if (!output_data_type.ok()) {
-    record_metrics(output_data_type.status());
-    reactor->Finish(ToGrpcStatus(output_data_type.status()));
-    return reactor;
+    return finish_sync(output_data_type.status(), model_entry);
   }
   bool output_is_tensor = (*output_data_type == xla_serving::KernelIODataType::kTensor);
 #if ENABLE_TF == 1
   // Tensor outputs are converted via ToHostBuffer after execution.
 #else
   if (output_is_tensor) {
-    absl::Status status = absl::UnimplementedError(
-        "TensorFlow tensor outputs require building the server with "
-        "--define=ENABLE_TF=1.");
-    record_metrics(status);
-    reactor->Finish(ToGrpcStatus(status));
-    return reactor;
+    return finish_sync(
+        absl::UnimplementedError(
+            "TensorFlow tensor outputs require building the server with "
+            "--define=ENABLE_TF=1."),
+        model_entry);
   }
 #endif
 
@@ -519,26 +569,32 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::Predict(
   }
 
   tsl::Future<absl::flat_hash_map<std::string, xla_serving::Value>> future =
-      model_entry->interpreter->RunAsyncWithMapReturn(
+      model_entry->interpreter().RunAsyncWithMapReturn(
           pipeline_name, /*positional_inputs=*/{}, std::move(*input_with_names),
           run_options);
 
+  // Capture `model_entry` by value so the underlying Interpreter stays alive
+  // until async execution completes. Release `model_entry` before
+  // `reactor->Finish` so any deferred deletion is scheduled onto
+  // `model_cleanup_thread_pool_` before server shutdown unblocks
+  // `grpc::Server::Wait()`.
   future.OnReady(
-      [reactor, response, record_metrics, output_is_tensor, model_name,
+      [model_entry = std::move(model_entry), reactor, response, record_metrics,
+       output_is_tensor, model_name,
        pipeline_name = std::string(pipeline_name)](
           absl::StatusOr<absl::flat_hash_map<std::string, xla_serving::Value>>
-              output_with_names) {
+              output_with_names) mutable {
+        absl::Status final_status;
         if (!output_with_names.ok()) {
-          record_metrics(output_with_names.status());
-          reactor->Finish(ToGrpcStatus(output_with_names.status()));
-          return;
+          final_status = output_with_names.status();
+        } else {
+          final_status = ConvertOutputsToResponse(
+              std::move(*output_with_names), output_is_tensor, pipeline_name,
+              model_name, response);
         }
-
-        absl::Status conversion_status = ConvertOutputsToResponse(
-            std::move(*output_with_names), output_is_tensor, pipeline_name,
-            model_name, response);
-        record_metrics(conversion_status);
-        reactor->Finish(ToGrpcStatus(conversion_status));
+        record_metrics(final_status);
+        model_entry.reset();
+        reactor->Finish(ToGrpcStatus(final_status));
       });
 
   return reactor;
@@ -550,32 +606,32 @@ OrbaxCallbackGrpcServer::RunPredictInternal(
     absl::string_view pipeline_name, const xla_serving::RunOptions& run_options) {
   TF_ASSIGN_OR_RETURN(
       auto input_with_names,
-      PrepareInputs(request, pipeline_name, model_entry.interpreter.get(),
+      PrepareInputs(request, pipeline_name, &model_entry.interpreter(),
                     host_allocator_.get()));
 
-  return model_entry.interpreter->RunWithMapReturn(
+  return model_entry.interpreter().RunWithMapReturn(
       pipeline_name, /*positional_inputs=*/{}, input_with_names, run_options);
 }
 
 absl::Status OrbaxCallbackGrpcServer::Warmup(const ModelEntry& model_entry,
                                              bool warmup_all_batch_sizes) {
   std::string warmup_path =
-      absl::StrCat(model_entry.path, "/", kWarmupRequestsRelativePath);
+      absl::StrCat(model_entry.base_path(), "/", kWarmupRequestsRelativePath);
   tsl::Env* env = tsl::Env::Default();
   TF_RETURN_IF_ERROR(env->FileExists(warmup_path));
 
-  LOG(INFO) << "Running warmup for model '" << model_entry.name << "' from "
+  LOG(INFO) << "Running warmup for model '" << model_entry.name() << "' from "
             << warmup_path;
 
   auto per_model_data =
       std::make_unique<xla_serving::WarmupStateRegistry::PerModelData>(
           xla_serving::WarmupStateRegistry::PerModelData{
               .warmup_all_batch_sizes = warmup_all_batch_sizes});
-  // TODO: Support model versioning.
   TF_ASSIGN_OR_RETURN(
       xla_serving::WarmupStateRegistry::Handle warmup_handle,
       xla_serving::GetGlobalWarmupStateRegistry().Register(
-          {model_entry.name, /*version=*/0}, std::move(per_model_data)));
+          {model_entry.name(), model_entry.serving_version()},
+          std::move(per_model_data)));
 
   std::unique_ptr<tsl::RandomAccessFile> file;
   TF_RETURN_IF_ERROR(env->NewRandomAccessFile(warmup_path, &file));
@@ -613,7 +669,7 @@ absl::Status OrbaxCallbackGrpcServer::Warmup(const ModelEntry& model_entry,
     absl::StatusOr<absl::flat_hash_map<std::string, xla_serving::Value>> warmup_status =
         RunPredictInternal(model_entry, request, pipeline_name, run_options);
     if (!warmup_status.ok()) {
-      LOG(ERROR) << "Warmup failed for model '" << model_entry.name
+      LOG(ERROR) << "Warmup failed for model '" << model_entry.name()
                  << "' pipeline '" << pipeline_name
                  << "': " << warmup_status.status();
       return warmup_status.status();
@@ -626,7 +682,7 @@ absl::Status OrbaxCallbackGrpcServer::Warmup(const ModelEntry& model_entry,
         "Failed to parse warmup file (truncated or corrupt)");
   }
 
-  LOG(INFO) << "Warmup completed successfully for model '" << model_entry.name
+  LOG(INFO) << "Warmup completed successfully for model '" << model_entry.name()
             << "'.";
   return absl::OkStatus();
 }
@@ -657,18 +713,14 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::GetModelMetadata(
         ->Add(latency_ms);
   });
 
-  auto it = models_.find(target_model_name);
-  if (it == models_.end()) {
+  std::shared_ptr<ModelEntry> model_entry;
+  if (auto it = models_.find(target_model_name); it != models_.end()) {
+    model_entry = it->second;
+  }
+  if (model_entry == nullptr) {
     status = absl::NotFoundError(
         absl::StrCat("Model not found or model name mismatch: [",
                      request->model_spec().name(), "]"));
-    reactor->Finish(ToGrpcStatus(status));
-    return reactor;
-  }
-
-  const auto& model_entry = it->second;
-  if (model_entry->interpreter == nullptr) {
-    status = absl::FailedPreconditionError("Interpreter not initialized.");
     reactor->Finish(ToGrpcStatus(status));
     return reactor;
   }
@@ -678,7 +730,9 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::GetModelMetadata(
           ? absl::string_view(kDefaultServingSignatureDefKey)
           : absl::string_view(request->model_spec().signature_name());
 
-  auto pipeline_or = model_entry->interpreter->GetPipelineProto(signature_name);
+  auto pipeline_or =
+      model_entry->interpreter().GetPipelineProto(signature_name);
+  model_entry.reset();
   if (!pipeline_or.ok()) {
     status = pipeline_or.status();
     reactor->Finish(ToGrpcStatus(pipeline_or.status()));
