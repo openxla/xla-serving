@@ -15,6 +15,7 @@
 #ifndef XLA_SERVING_RUNTIME_KERNEL_BATCHING_BATCH_RUNNER_OP_H_
 #define XLA_SERVING_RUNTIME_KERNEL_BATCHING_BATCH_RUNNER_OP_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -47,6 +48,7 @@ namespace xla_serving {
 struct BatchRunnerOpOptions {
   std::vector<MetaArgSpec> input_signature;
   std::vector<MetaArgSpec> output_signature;
+  bool keyword_arguments_based = false;
   int num_batch_threads = 0;
 
   int max_enqueued_batches = 0;
@@ -82,11 +84,17 @@ class XlaServingBatchResource : public BatchResourceBase {
       const BatchResourceBase::QueueOptions& batcher_queue_options,
       std::vector<int32_t> allowed_batch_sizes,
       tsl::thread::ThreadPool* thread_pool,
-      std::vector<RaggedInputSpec> ragged_inputs = {})
+      std::vector<RaggedInputSpec> ragged_inputs = {},
+      bool keyword_arguments_based = false,
+      std::shared_ptr<const FlatSignature> batch_input_signature = nullptr,
+      std::shared_ptr<const FlatSignature> batch_output_signature = nullptr)
       : BatchResourceBase(std::move(batcher), batcher_queue_options,
                           allowed_batch_sizes, thread_pool,
                           std::move(ragged_inputs)),
-        batched_graph_(std::move(batched_graph)) {}
+        batched_graph_(std::move(batched_graph)),
+        keyword_arguments_based_(keyword_arguments_based),
+        batch_input_signature_(std::move(batch_input_signature)),
+        batch_output_signature_(std::move(batch_output_signature)) {}
 
   const std::vector<std::unique_ptr<Kernel>>& batched_graph() const {
     return batched_graph_;
@@ -105,6 +113,9 @@ class XlaServingBatchResource : public BatchResourceBase {
 
  private:
   std::vector<std::unique_ptr<Kernel>> batched_graph_;
+  bool keyword_arguments_based_ = false;
+  std::shared_ptr<const FlatSignature> batch_input_signature_;
+  std::shared_ptr<const FlatSignature> batch_output_signature_;
 };
 
 // A kernel that runs a a sequence of kernels in a batch mode.
@@ -118,18 +129,25 @@ class BatchRunnerOp : public CancellableAsyncKernel {
   std::string Name() const override;
 
   int GetNumInputs() const override {
-    return batch_resource_->batched_graph().front()->GetNumInputs();
+    return input_signature() != nullptr
+               ? static_cast<int>(input_signature()->specs().size())
+               : batch_resource_->batched_graph().front()->GetNumInputs();
   }
 
   absl::Span<const xla::ifrt::DType> GetInputDTypes() const
       ABSL_ATTRIBUTE_LIFETIME_BOUND override {
+    if (!input_dtypes_.empty()) {
+      return input_dtypes_;
+    }
     return batch_resource_->batched_graph().empty()
                ? absl::Span<const xla::ifrt::DType>()
                : batch_resource_->batched_graph().front()->GetInputDTypes();
   }
 
   int GetNumOutputs() const override {
-    return batch_resource_->batched_graph().back()->GetNumOutputs();
+    return output_signature() != nullptr
+               ? static_cast<int>(output_signature()->specs().size())
+               : batch_resource_->batched_graph().back()->GetNumOutputs();
   }
 
   // TODO: Make it to private and use `CreateBatchRunnerOp`.
@@ -139,7 +157,14 @@ class BatchRunnerOp : public CancellableAsyncKernel {
       std::unique_ptr<FlatSignature> output_signature = nullptr)
       : CancellableAsyncKernel(std::move(input_signature),
                                std::move(output_signature)),
-        batch_resource_(std::move(batch_resource)) {}
+        batch_resource_(std::move(batch_resource)) {
+    if (this->input_signature() != nullptr) {
+      input_dtypes_.reserve(this->input_signature()->specs().size());
+      for (const MetaArgSpec& spec : this->input_signature()->specs()) {
+        input_dtypes_.push_back(spec.spec.dtype);
+      }
+    }
+  }
 
   Kernel::IODataTypes GetIODataTypes() const override {
     return {.input = KernelIODataType::kHostBuffer,
@@ -152,6 +177,7 @@ class BatchRunnerOp : public CancellableAsyncKernel {
   tsl::Future<> RunAsyncInternal(ExecuteContext& context) override;
 
   tsl::core::RefCountPtr<XlaServingBatchResource> batch_resource_;
+  std::vector<xla::ifrt::DType> input_dtypes_;
 };
 
 // The `thread_pool` will be used for non-blocking tasks such as concat and

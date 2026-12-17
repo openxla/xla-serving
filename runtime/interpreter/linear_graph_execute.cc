@@ -14,6 +14,7 @@
 
 #include "runtime/interpreter/linear_graph_execute.h"  // from @xla_serving
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "runtime/interpreter/context.h"  // from @xla_serving
+#include "absl/base/nullability.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
 #include "absl/log/check.h"  // from @abseil-cpp
 #include "absl/log/log.h"  // from @abseil-cpp
@@ -200,7 +202,8 @@ ExecuteLinearGraphWithKeywordArgs(
     RunContext run_context,
     const absl::flat_hash_map<std::string, Value>& keyword_inputs,
     absl::Span<const std::unique_ptr<Kernel>> graph,
-    absl::string_view model_name, int64_t model_version) {
+    absl::string_view model_name, int64_t model_version,
+    std::vector<Value>* absl_nullable unnamed_outputs) {
   tsl::profiler::TraceMe trace_me([&]() {
     return tsl::profiler::TraceMeEncode(
         "ExecuteLinearGraphWithKeywordArgs",
@@ -212,17 +215,38 @@ ExecuteLinearGraphWithKeywordArgs(
   execute_context.metadata.model_version = model_version;
   execute_context.named_values = keyword_inputs;
   execute_context.run_context = std::move(run_context);
-  std::vector<Value> outputs;
-  for (auto& kernel : graph) {
+  std::vector<Value> last_positional_outputs;
+  const Kernel* prev_kernel = nullptr;
+  for (size_t stage_idx = 0; stage_idx < graph.size(); ++stage_idx) {
+    auto& kernel = graph[stage_idx];
     tsl::profiler::TraceMe trace_me([&]() {
       return tsl::profiler::TraceMeEncode(
           absl::StrCat("ExecuteLinearGraphKernel-", kernel->Name()),
           {{"model_id", absl::StrCat(model_name, ":", model_version)}});
     });
+    if (kernel->input_signature() == nullptr) {
+      if (last_positional_outputs.empty() && prev_kernel != nullptr &&
+          prev_kernel->output_signature() != nullptr) {
+        TF_RETURN_IF_ERROR(prev_kernel->output_signature()->FillArgs(
+            last_positional_outputs, execute_context.named_values));
+      }
+      execute_context.inputs = absl::MakeSpan(last_positional_outputs);
+    }
     TF_RETURN_IF_ERROR(kernel->Run(execute_context));
+    execute_context.inputs = absl::Span<const Value>();
+    if (!execute_context.outputs.empty()) {
+      last_positional_outputs = std::move(execute_context.outputs);
+      execute_context.outputs.clear();
+    } else {
+      last_positional_outputs.clear();
+    }
+    prev_kernel = kernel.get();
+  }
+  if (unnamed_outputs != nullptr) {
+    *unnamed_outputs = std::move(last_positional_outputs);
   }
   return execute_context.named_values;
-};
+}
 
 tsl::Future<std::vector<Value>> AsyncExecuteLinearGraph(
     const RunContext run_context, absl::Span<const Value> inputs,

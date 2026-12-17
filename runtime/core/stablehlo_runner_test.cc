@@ -74,6 +74,7 @@
 #include "xla/hlo/ir/tile_assignment.h"  // from @xla
 #include "xla/pjrt/proto/compile_options.pb.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
+#include "xla/python/ifrt/attribute_map.h"  // from @xla
 #include "xla/python/ifrt/device.h"  // from @xla
 #include "xla/python/ifrt/device_list.h"  // from @xla
 #include "xla/python/ifrt/dtype.h"  // from @xla
@@ -88,6 +89,7 @@
 #include "xla/tsl/concurrency/ref_count.h"  // from @xla
 #include "xla/tsl/framework/serving_device_selector.h"  // from @xla
 #include "xla/tsl/framework/test_util/mock_serving_device_selector.h"  // from @xla
+#include "xla/tsl/lib/core/status_test_util.h"  // from @xla
 #include "xla/tsl/lib/monitoring/cell_reader.h"  // from @xla
 #include "xla/tsl/platform/env.h"  // from @xla
 #include "xla/tsl/platform/statusor.h"  // from @xla
@@ -3707,8 +3709,18 @@ TEST_F(StableHloRunnerAotTest,
   SingleArrayH2DTransferExecutor h2d_executor(
       tsl::MakeRef<::testing::NiceMock<DestructionNotifyingArray>>(
           &input_array_destroyed));
-  xla::ifrt::ArrayRef output_array =
-      tsl::MakeRef<::testing::NiceMock<xla::ifrt::MockArray>>();
+  // Use a host-placed output backed by a real array so Execute() waits on
+  // `status_future` (all-device outputs intentionally return without awaiting
+  // execution completion).
+  xla::ifrt::ShardingRef output_sharding = xla::ifrt::HloSharding::Create(
+      device_list, xla::ifrt::MemoryKind(), xla::HloSharding::Replicate());
+  HostBuffer output_host_buffer =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f}, xla::ifrt::Shape({2, 2}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::ArrayRef output_array,
+      sharding_internal::MakeArrayFromHostBuffer(
+          *ifrt_client, output_host_buffer, device_list, output_sharding,
+          *thread_pool));
 
   auto [status_promise, status_future] = tsl::MakePromise<>();
   auto mock_exec =
@@ -3759,9 +3771,7 @@ TEST_F(StableHloRunnerAotTest,
   absl::StatusOr<std::vector<xla_serving::Value>> execute_result;
   absl::Notification execute_done;
   thread_pool->Schedule([&]() {
-    execute_result = runner->Execute(
-        values, StableHloRunnerBase::ExecuteOptions::AllDevice(1),
-        RunContext{});
+    execute_result = runner->Execute(values, RunContext{});
     execute_done.Notify();
   });
 
@@ -3775,6 +3785,271 @@ TEST_F(StableHloRunnerAotTest,
   execute_done.WaitForNotification();
   ASSERT_THAT(execute_result, absl_testing::IsOk());
   ASSERT_EQ(execute_result->size(), 1);
+}
+
+TEST_F(StableHloRunnerAotTest,
+       AotCreateMultiBucketMismatchUserInputPlacementFails) {
+  std::vector<std::string> weights = {};
+
+  auto mock_exec_0 = std::make_unique<xla::ifrt::MockLoadedExecutable>();
+  auto mock_exec_1 = std::make_unique<xla::ifrt::MockLoadedExecutable>();
+  std::vector<xla::ifrt::LoadedExecutableRef> executables;
+  executables.push_back(xla::ifrt::LoadedExecutableRef(std::move(mock_exec_0)));
+  executables.push_back(xla::ifrt::LoadedExecutableRef(std::move(mock_exec_1)));
+
+  std::vector<std::vector<int>> module_kept_var_indices = {{0}, {0}};
+  std::vector<ArgSpec> inputs_0 = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                                    .shape = ArgShape({2, 8}),
+                                    .sharding = xla::HloSharding::Replicate(),
+                                    .placement = Placement::kDevice}};
+  std::vector<ArgSpec> inputs_1 = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                                    .shape = ArgShape({4, 8}),
+                                    .sharding = xla::HloSharding::Replicate(),
+                                    .placement = Placement::kHost}};
+  std::vector<ArgSpec> outputs_0 = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                                     .shape = ArgShape({2, 8}),
+                                     .sharding = xla::HloSharding::Replicate()}};
+  std::vector<ArgSpec> outputs_1 = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                                     .shape = ArgShape({4, 8}),
+                                     .sharding = xla::HloSharding::Replicate()}};
+
+  std::vector<StableHloIOSpec> io_specs;
+  io_specs.push_back(StableHloIOSpec{.inputs = std::move(inputs_0),
+                                     .outputs = std::move(outputs_0)});
+  io_specs.push_back(StableHloIOSpec{.inputs = std::move(inputs_1),
+                                     .outputs = std::move(outputs_1)});
+
+  StableHloRunnerAotOptions options{
+      .base_options =
+          {
+              .client = ifrt_client,
+              .thread_pool = thread_pool.get(),
+              .ifrt_loaded_variable_registry = &ifrt_loaded_variable_registry,
+              .weights = std::move(weights),
+              .assigned_devices = assigned_devices,
+          },
+      .executables = std::move(executables),
+      .stablehlo = CreateMockStableHloTestHelper(
+          std::move(module_kept_var_indices), std::move(io_specs),
+          /*num_weights=*/0),
+      .aot_memory_regions = {},
+  };
+
+  EXPECT_THAT(AotStableHloRunner::Create(std::move(options)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Mismatched input placement across buckets")));
+}
+
+TEST_F(StableHloRunnerAotTest,
+       ExecuteSkipsStatusAwaitWhenAllDeviceOutputs) {
+  HostBuffer expected_output_host =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f}, xla::ifrt::Shape({2, 2}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(ifrt_client.get(), {0}));
+  xla::ifrt::ShardingRef sharding = xla::ifrt::SingleDeviceSharding::Create(
+      device_list->devices().front(), xla::ifrt::MemoryKind());
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::ArrayRef output_array,
+      sharding_internal::MakeArrayFromHostBuffer(
+          *ifrt_client, expected_output_host, device_list, sharding,
+          *thread_pool));
+
+  auto mock_exec = std::make_unique<xla::ifrt::MockLoadedExecutable>();
+  EXPECT_CALL(*mock_exec, client()).WillRepeatedly(Return(ifrt_client.get()));
+  EXPECT_CALL(*mock_exec, name()).WillRepeatedly(Return("mock_exec"));
+  EXPECT_CALL(*mock_exec, devices()).WillRepeatedly(Return(std::nullopt));
+
+  auto [pending_status_promise, pending_status_future] = tsl::MakePromise<>();
+
+  {
+    testing::InSequence seq;
+    // 1. Host output run sets fill_status=true.
+    EXPECT_CALL(*mock_exec, Execute(testing::_, testing::_, testing::_))
+        .WillOnce([&](absl::Span<xla::ifrt::ArrayRef>,
+                      const xla::ifrt::LoadedExecutable::ExecuteOptions& opts,
+                      std::optional<xla::ifrt::DeviceListRef>) {
+          EXPECT_TRUE(opts.fill_status);
+          return xla::ifrt::LoadedExecutable::ExecuteResult{
+              .status = tsl::Future<>(absl::OkStatus()),
+              .outputs = {output_array},
+          };
+        });
+    // 2. All-device output run sets fill_status=false and skips status.Await().
+    EXPECT_CALL(*mock_exec, Execute(testing::_, testing::_, testing::_))
+        .WillOnce([&](absl::Span<xla::ifrt::ArrayRef>,
+                      const xla::ifrt::LoadedExecutable::ExecuteOptions& opts,
+                      std::optional<xla::ifrt::DeviceListRef>) {
+          EXPECT_FALSE(opts.fill_status);
+          return xla::ifrt::LoadedExecutable::ExecuteResult{
+              .status = std::move(pending_status_future),
+              .outputs = {output_array},
+          };
+        });
+  }
+
+  std::vector<xla::ifrt::LoadedExecutableRef> executables;
+  executables.push_back(xla::ifrt::LoadedExecutableRef(std::move(mock_exec)));
+
+  std::vector<ArgSpec> inputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                                  .shape = ArgShape({2, 2}),
+                                  .ifrt_shape = xla::ifrt::Shape({2, 2}),
+                                  .sharding = xla::HloSharding::Replicate()}};
+  std::vector<ArgSpec> outputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                                   .shape = ArgShape({2, 2}),
+                                   .ifrt_shape = xla::ifrt::Shape({2, 2}),
+                                   .sharding = xla::HloSharding::Replicate()}};
+  std::vector<StableHloIOSpec> io_specs;
+  io_specs.push_back(StableHloIOSpec{.inputs = std::move(inputs),
+                                     .outputs = std::move(outputs)});
+
+  StableHloRunnerAotOptions options{
+      .base_options =
+          {
+              .client = ifrt_client,
+              .thread_pool = thread_pool.get(),
+              .ifrt_loaded_variable_registry = &ifrt_loaded_variable_registry,
+              .weights = {},
+              .assigned_devices = assigned_devices,
+          },
+      .executables = std::move(executables),
+      .stablehlo = CreateMockStableHloTestHelper(/*module_kept_var_indices=*/{{0}},
+                                                 std::move(io_specs),
+                                                 /*num_weights=*/0),
+      .aot_memory_regions = {},
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(auto runner,
+                          AotStableHloRunner::Create(std::move(options)));
+
+  std::vector<Value> input_values = {Value(expected_output_host)};
+  RunContext run_context;
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<Value> host_outputs,
+      runner->Execute(input_values, StableHloRunner::ExecuteOptions::AllHost(1),
+                      run_context));
+  ASSERT_EQ(host_outputs.size(), 1);
+  EXPECT_THAT(host_outputs[0].Get<HostBuffer>(),
+              HostBufferEq(expected_output_host));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<Value> device_outputs,
+      runner->Execute(input_values,
+                      StableHloRunner::ExecuteOptions::AllDevice(1),
+                      run_context));
+  ASSERT_EQ(device_outputs.size(), 1);
+  EXPECT_TRUE(device_outputs[0].IsType<xla_serving::DeviceBuffer>());
+
+  std::move(pending_status_promise).Set(absl::OkStatus());
+}
+
+TEST_F(StableHloRunnerExecuteOptionsTest,
+       ExecuteChainedDeviceBufferPreservesPortableDevice) {
+  const int target_idx = ifrt_client_->addressable_device_count() > 1 ? 1 : 0;
+  xla::ifrt::Device* target_device =
+      ifrt_client_->addressable_devices()[target_idx];
+  std::optional<std::vector<int>> device_assignment;
+  absl::StatusOr<std::vector<int64_t>> coords_attr =
+      target_device->Attributes().Get<std::vector<int64_t>>("coords");
+  absl::StatusOr<int64_t> core_on_chip_attr =
+      target_device->Attributes().Get<int64_t>("core_on_chip");
+  if (coords_attr.ok() && coords_attr->size() == 3 && core_on_chip_attr.ok()) {
+    device_assignment = {static_cast<int>((*coords_attr)[0]),
+                         static_cast<int>((*coords_attr)[1]),
+                         static_cast<int>((*coords_attr)[2]),
+                         static_cast<int>(*core_on_chip_attr)};
+  }
+  auto pinned_devices = std::make_shared<const AssignedDevices>(AssignedDevices{
+      .device_assignment = std::move(device_assignment),
+      .num_replicas = 1,
+      .num_cores_per_replica = 1});
+
+  const std::string file_path =
+      tsl::GetDataDependencyFilepath(kSimpleModelPath);
+  std::string hlo_str;
+  ASSERT_OK(tsl::ReadFileToString(tsl::Env::Default(), file_path, &hlo_str));
+  StableHlo::Spec stablehlo_spec = {
+      .inputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                  .shape = ArgShape({2, 2}),
+                  .sharding = xla::HloSharding::Replicate()},
+                 {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                  .shape = ArgShape({2, 8}),
+                  .sharding = xla::HloSharding::Replicate()}},
+      .outputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                   .shape = ArgShape({2, 8}),
+                   .sharding = xla::HloSharding::Replicate()},
+                  {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                   .shape = ArgShape({2, 8}),
+                   .sharding = xla::HloSharding::Replicate()}},
+      .mlir_module = hlo_str,
+      .mlir_module_kept_var_idx = {0, 1},
+  };
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHlo> stablehlo1,
+                          StableHlo::Create({stablehlo_spec}));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHlo> stablehlo2,
+                          StableHlo::Create({stablehlo_spec}));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<StableHloRunner> runner1,
+      StableHloRunner::Create(
+          std::move(stablehlo1), GetCompileOptions(pinned_devices),
+          ifrt_client_, /*persistent_compilation_cache=*/nullptr,
+          &ifrt_loaded_variable_registry_, {},
+          /*compilation_environment_proto=*/nullptr, thread_pool_.get(),
+          /*optimizer=*/nullptr, pinned_devices,
+          /*serving_core_selector=*/nullptr));
+
+  auto portable_devices =
+      std::make_shared<const AssignedDevices>(AssignedDevices{
+          .num_replicas = 1, .num_cores_per_replica = 1});
+  auto device_selector =
+      std::make_unique<tsl::test_util::MockServingDeviceSelector>();
+  auto serving_core_selector = std::make_unique<ServingCoreSelector>(
+      device_selector.get(), ifrt_client_->addressable_device_count(),
+      /*record_core_selection_by_fingerprint=*/true);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<StableHloRunner> runner2,
+      StableHloRunner::Create(
+          std::move(stablehlo2), GetCompileOptions(portable_devices),
+          ifrt_client_, /*persistent_compilation_cache=*/nullptr,
+          &ifrt_loaded_variable_registry_, {},
+          /*compilation_environment_proto=*/nullptr, thread_pool_.get(),
+          /*optimizer=*/nullptr, portable_devices,
+          serving_core_selector.get()));
+
+  std::vector<Value> input_values = {
+      Value(
+          AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0}, xla::ifrt::Shape({2, 2}))),
+      Value(AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+                                 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0},
+                                xla::ifrt::Shape({2, 8})))};
+
+  // Warm up portable runner2 across all addressable devices first.
+  for (int i = 0; i < ifrt_client_->addressable_device_count(); ++i) {
+    TF_ASSERT_OK(runner2->Execute(input_values, RunContext{}).status());
+  }
+
+  // Produce DeviceBuffer outputs pinned on `target_device` from runner1.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<Value> stage1_device_outputs,
+      runner1->Execute(input_values,
+                       StableHloRunner::ExecuteOptions::AllDevice(2),
+                       RunContext{}));
+  ASSERT_EQ(stage1_device_outputs.size(), 2);
+  ASSERT_TRUE(stage1_device_outputs[0].IsType<xla_serving::DeviceBuffer>());
+
+  // Portable runner2 should reuse the DeviceBuffer's device without calling
+  // ReserveDevice().
+  EXPECT_CALL(*device_selector, ReserveDevice(_)).Times(0);
+
+  std::vector<Value> stage2_inputs = {input_values[0],
+                                      stage1_device_outputs[0]};
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<Value> stage2_outputs,
+                          runner2->Execute(stage2_inputs, RunContext{}));
+  ASSERT_EQ(stage2_outputs.size(), 2);
+  EXPECT_TRUE(stage2_outputs[0].IsType<HostBuffer>());
 }
 
 //===----------------------------------------------------------------------===//

@@ -18,11 +18,13 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/cleanup/cleanup.h"  // from @abseil-cpp
+#include "absl/container/flat_hash_map.h"  // from @abseil-cpp
 #include "absl/functional/any_invocable.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
@@ -94,11 +96,55 @@ void XlaServingBatchResource::ProcessFuncBatchImpl(
     run_context.request_ids = std::move(batch_request_ids);
   }
 
-  outputs = ExecuteLinearGraph(
-      run_context, context.inputs, batched_graph_,
-      context.metadata.model_name, context.metadata.model_version);
-  if (!outputs.ok()) {
-    return;
+  const bool use_keyword_graph =
+      keyword_arguments_based_ && batched_graph_.size() > 1 &&
+      batch_input_signature_ != nullptr &&
+      batch_input_signature_->IsAllSpecWithName();
+  if (use_keyword_graph) {
+    absl::StatusOr<absl::flat_hash_map<std::string, Value>> keyword_inputs =
+        batch_input_signature_->UnflattenToMap(inputs_copy_values);
+    if (!keyword_inputs.ok()) {
+      outputs = keyword_inputs.status();
+      return;
+    }
+
+    std::vector<Value> unnamed_outputs;
+    absl::StatusOr<absl::flat_hash_map<std::string, Value>> keyword_outputs =
+        ExecuteLinearGraphWithKeywordArgs(
+            std::move(run_context), *keyword_inputs, batched_graph_,
+            context.metadata.model_name, context.metadata.model_version,
+            &unnamed_outputs);
+    if (!keyword_outputs.ok()) {
+      outputs = keyword_outputs.status();
+      return;
+    }
+    std::vector<Value> flat_outputs;
+    if (batch_output_signature_ != nullptr &&
+        batch_output_signature_->IsAllSpecWithName()) {
+      absl::Status fill_status =
+          batch_output_signature_->FillArgs(flat_outputs, *keyword_outputs);
+      if (!fill_status.ok()) {
+        outputs = std::move(fill_status);
+        return;
+      }
+    } else {
+      flat_outputs = std::move(unnamed_outputs);
+    }
+    for (size_t i = 0; i < flat_outputs.size(); ++i) {
+      if (!flat_outputs[i].IsType<HostBuffer>()) {
+        outputs = absl::InternalError(absl::StrCat(
+            "BatchRunnerOp output #", i, " must be a HostBuffer."));
+        return;
+      }
+    }
+    outputs = std::move(flat_outputs);
+  } else {
+    outputs = ExecuteLinearGraph(run_context, context.inputs, batched_graph_,
+                                 context.metadata.model_name,
+                                 context.metadata.model_version);
+    if (!outputs.ok()) {
+      return;
+    }
   }
   combined_outputs->reserve(outputs->size());
   for (const auto& output : *outputs) {
@@ -113,13 +159,18 @@ XlaServingBatchResource::GetInputsToBatch(
   if (positional_inputs.empty()) {
     return absl::InvalidArgumentError("Batching inputs cannot be empty.");
   }
-  if (!batched_graph_.empty()) {
-    const int expected_num_inputs = batched_graph_.front()->GetNumInputs();
-    if (positional_inputs.size() != static_cast<size_t>(expected_num_inputs)) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("BatchRunnerOp expected ", expected_num_inputs,
-                       " inputs, but got ", positional_inputs.size(), "."));
-    }
+  const std::optional<int> expected_num_inputs =
+      batch_input_signature_ != nullptr
+          ? std::make_optional(
+                static_cast<int>(batch_input_signature_->specs().size()))
+          : (!batched_graph_.empty()
+                 ? std::make_optional(batched_graph_.front()->GetNumInputs())
+                 : std::nullopt);
+  if (expected_num_inputs.has_value() &&
+      positional_inputs.size() != static_cast<size_t>(*expected_num_inputs)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("BatchRunnerOp expected ", *expected_num_inputs,
+                     " inputs, but got ", positional_inputs.size(), "."));
   }
   return positional_inputs;
 }
@@ -243,20 +294,31 @@ absl::StatusOr<std::unique_ptr<Kernel>> CreateBatchRunnerOp(
           options.priority_aware_batching_options, thread_pool,
           options.allocator, options.ragged_inputs);
 
-  tsl::core::RefCountPtr<XlaServingBatchResource> batch_resource(
-      new XlaServingBatchResource(std::move(kernels), batcher, queue_options,
-                                  options.allowed_batch_sizes, thread_pool,
-                                  options.ragged_inputs));
   std::unique_ptr<FlatSignature> input_signature;
-
+  std::shared_ptr<const FlatSignature> batch_input_signature;
   if (!options.input_signature.empty()) {
     input_signature = std::make_unique<FlatSignature>(options.input_signature);
+    if (options.keyword_arguments_based && kernels.size() > 1) {
+      batch_input_signature =
+          std::make_shared<const FlatSignature>(options.input_signature);
+    }
   }
   std::unique_ptr<FlatSignature> output_signature;
+  std::shared_ptr<const FlatSignature> batch_output_signature;
   if (!options.output_signature.empty()) {
     output_signature =
         std::make_unique<FlatSignature>(options.output_signature);
+    if (options.keyword_arguments_based && kernels.size() > 1) {
+      batch_output_signature =
+          std::make_shared<const FlatSignature>(options.output_signature);
+    }
   }
+  tsl::core::RefCountPtr<XlaServingBatchResource> batch_resource(
+      new XlaServingBatchResource(
+          std::move(kernels), batcher, queue_options,
+          options.allowed_batch_sizes, thread_pool, options.ragged_inputs,
+          options.keyword_arguments_based, std::move(batch_input_signature),
+          std::move(batch_output_signature)));
   return std::make_unique<BatchRunnerOp>(std::move(batch_resource),
                                          std::move(input_signature),
                                          std::move(output_signature));

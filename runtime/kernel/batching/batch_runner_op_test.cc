@@ -16,6 +16,7 @@
 // coverage.
 #include "runtime/kernel/batching/batch_runner_op.h"  // from @xla_serving
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -27,6 +28,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/container/flat_hash_map.h"  // from @abseil-cpp
 #include "absl/flags/flag.h"  // from @abseil-cpp
 #include "absl/log/log.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
@@ -35,6 +37,7 @@
 #include "absl/strings/string_view.h"  // from @abseil-cpp
 #include "absl/synchronization/blocking_counter.h"  // from @abseil-cpp
 #include "absl/synchronization/mutex.h"  // from @abseil-cpp
+#include "absl/synchronization/notification.h"  // from @abseil-cpp
 #include "absl/time/time.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
 #include "runtime/core/allocator.h"  // from @xla_serving
@@ -1763,6 +1766,158 @@ TEST(BatchRunnerOpIdentityKernelTest,
                 ElementsAre(ValueOfType<HostBuffer>(
                     HostBufferEq(valid_inputs[0].Get<HostBuffer>()))));
   }
+}
+
+class PipelinedMockStageKernel : public CancellableKernel {
+ public:
+  using StageFn =
+      std::function<absl::Status(const ExecuteContext&, std::vector<Value>&)>;
+
+  PipelinedMockStageKernel(std::string name,
+                           std::unique_ptr<FlatSignature> input_signature,
+                           std::unique_ptr<FlatSignature> output_signature,
+                           StageFn stage_fn)
+      : CancellableKernel(std::move(input_signature),
+                          std::move(output_signature)),
+        name_(std::move(name)),
+        stage_fn_(std::move(stage_fn)) {}
+
+  std::string Name() const override { return name_; }
+  int GetNumInputs() const override {
+    return static_cast<int>(input_signature()->specs().size());
+  }
+  int GetNumOutputs() const override {
+    return static_cast<int>(output_signature()->specs().size());
+  }
+  IODataTypes GetIODataTypes() const override {
+    return {.input = KernelIODataType::kHostBuffer,
+            .output = KernelIODataType::kHostBuffer};
+  }
+
+ private:
+  absl::Status RunInternal(ExecuteContext& context) override {
+    return stage_fn_(context, context.outputs);
+  }
+
+  std::string name_;
+  StageFn stage_fn_;
+};
+
+MetaArgSpec NamedF32Spec(std::string name) {
+  return MetaArgSpec{
+      .spec = {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+               .sharding = xla::HloSharding::Replicate()},
+      .name = std::move(name),
+  };
+}
+
+TEST(BatchRunnerOpPipeliningTest, MultiKernelKeywordGraphPipelinesCorrectly) {
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "kw_batch_pool", 4);
+
+  auto stage0 = std::make_unique<PipelinedMockStageKernel>(
+      "stage0",
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedF32Spec("a"), NamedF32Spec("b")}),
+      std::make_unique<FlatSignature>(std::vector<MetaArgSpec>{
+          NamedF32Spec("mid"), NamedF32Spec("aux_out")}),
+      [](const Kernel::ExecuteContext& ctx, std::vector<Value>& outputs) {
+        const HostBuffer& a = ctx.inputs[0].Get<HostBuffer>();
+        const HostBuffer& b = ctx.inputs[1].Get<HostBuffer>();
+        const int64_t batch_size = a.shape().dims()[0];
+        // Internal intermediate has shape [B, 2] to ensure it is not exported
+        // as a [B, 1] HostBuffer output of BatchRunnerOp.
+        HostBuffer mid(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                       xla::ifrt::Shape({batch_size, 2}));
+        HostBuffer aux_out(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                           xla::ifrt::Shape({batch_size, 1}));
+        for (int64_t i = 0; i < batch_size; ++i) {
+          float sum = a.flat<float>()(i) + b.flat<float>()(i);
+          mid.flat<float>()(2 * i) = sum;
+          mid.flat<float>()(2 * i + 1) = sum * 10.0f;
+          aux_out.flat<float>()(i) = a.flat<float>()(i) * 2.0f;
+        }
+        outputs.push_back(Value(std::move(mid)));
+        outputs.push_back(Value(std::move(aux_out)));
+        return absl::OkStatus();
+      });
+
+  auto stage1 = std::make_unique<PipelinedMockStageKernel>(
+      "stage1",
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedF32Spec("mid"), NamedF32Spec("c")}),
+      std::make_unique<FlatSignature>(
+          std::vector<MetaArgSpec>{NamedF32Spec("final_out")}),
+      [](const Kernel::ExecuteContext& ctx, std::vector<Value>& outputs) {
+        const HostBuffer& mid = ctx.inputs[0].Get<HostBuffer>();
+        const HostBuffer& c = ctx.inputs[1].Get<HostBuffer>();
+        const int64_t batch_size = c.shape().dims()[0];
+        HostBuffer final_out(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                             xla::ifrt::Shape({batch_size, 1}));
+        for (int64_t i = 0; i < batch_size; ++i) {
+          final_out.flat<float>()(i) =
+              mid.flat<float>()(2 * i) + c.flat<float>()(i);
+        }
+        outputs.push_back(Value(std::move(final_out)));
+        return absl::OkStatus();
+      });
+
+  std::vector<std::unique_ptr<Kernel>> batched_graph;
+  batched_graph.push_back(std::move(stage0));
+  batched_graph.push_back(std::move(stage1));
+
+  BatchRunnerOpOptions options{
+      .input_signature = {NamedF32Spec("a"), NamedF32Spec("b"),
+                          NamedF32Spec("c")},
+      .output_signature = {NamedF32Spec("aux_out"), NamedF32Spec("final_out")},
+      .keyword_arguments_based = true,
+      .num_batch_threads = 2,
+      .max_enqueued_batches = 4,
+      .max_batch_size = 2,
+      .batch_timeout_micros = 50000,
+      .allowed_batch_sizes = {2},
+      .allocator = DefaultAllocator::GetInstance(),
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Kernel> batch_runner_op,
+      CreateBatchRunnerOp(std::move(batched_graph), options, &thread_pool));
+  EXPECT_EQ(batch_runner_op->GetNumInputs(), 3);
+  EXPECT_EQ(batch_runner_op->GetNumOutputs(), 2);
+
+  auto* async_runner =
+      dynamic_cast<CancellableAsyncKernel*>(batch_runner_op.get());
+  ASSERT_NE(async_runner, nullptr);
+
+  Kernel::ExecuteContext ctx1;
+  ctx1.named_values = {
+      {"a", Value(AsHostBuffer<float>({1.0f}, xla::ifrt::Shape({1, 1})))},
+      {"b", Value(AsHostBuffer<float>({2.0f}, xla::ifrt::Shape({1, 1})))},
+      {"c", Value(AsHostBuffer<float>({10.0f}, xla::ifrt::Shape({1, 1})))},
+  };
+  Kernel::ExecuteContext ctx2;
+  ctx2.named_values = {
+      {"a", Value(AsHostBuffer<float>({3.0f}, xla::ifrt::Shape({1, 1})))},
+      {"b", Value(AsHostBuffer<float>({4.0f}, xla::ifrt::Shape({1, 1})))},
+      {"c", Value(AsHostBuffer<float>({20.0f}, xla::ifrt::Shape({1, 1})))},
+  };
+
+  tsl::Future<> f1 = async_runner->RunAsync(ctx1);
+  tsl::Future<> f2 = async_runner->RunAsync(ctx2);
+  TF_ASSERT_OK(f1.Await());
+  TF_ASSERT_OK(f2.Await());
+
+  EXPECT_THAT(
+      ctx1.named_values.at("aux_out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<float>({2.0f}, xla::ifrt::Shape({1, 1}))));
+  EXPECT_THAT(
+      ctx1.named_values.at("final_out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<float>({13.0f}, xla::ifrt::Shape({1, 1}))));
+  EXPECT_THAT(
+      ctx2.named_values.at("aux_out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<float>({6.0f}, xla::ifrt::Shape({1, 1}))));
+  EXPECT_THAT(
+      ctx2.named_values.at("final_out").Get<HostBuffer>(),
+      HostBufferEq(AsHostBuffer<float>({27.0f}, xla::ifrt::Shape({1, 1}))));
 }
 
 }  // namespace

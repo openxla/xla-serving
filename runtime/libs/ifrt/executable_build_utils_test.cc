@@ -39,7 +39,10 @@
 #include "absl/time/clock.h"  // from @abseil-cpp
 #include "absl/time/time.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
+#include "mlir/include/mlir/IR/Builders.h"  // from @llvm-project
+#include "mlir/include/mlir/IR/BuiltinAttributes.h"  // from @llvm-project
 #include "mlir/include/mlir/IR/BuiltinOps.h"  // from @llvm-project
+#include "mlir/include/mlir/IR/OperationSupport.h"  // from @llvm-project
 #include "mlir/include/mlir/IR/OwningOpRef.h"  // from @llvm-project
 #include "runtime/libs/ifrt/persistent_compilation_cache/ifrt_persistent_compilation_cache.h"  // from @xla_serving
 #include "runtime/libs/ifrt/stablehlo_loader.h"  // from @xla_serving
@@ -403,6 +406,82 @@ TEST(GetProgramFingerprintWithTimestampTest, FingerprintHasNoValue) {
   ASSERT_EQ(parts.size(), 2);
   EXPECT_EQ(parts[0], kMissingProgramFingerprint);
   EXPECT_EQ(parts[1], absl::StrCat(absl::ToUnixMicros(now)));
+}
+
+TEST(BuildIfrtExecutableTest,
+     DensePinnedModuleDisablesTpuSparseCoreAutoOffload) {
+  const std::string kMlirPath = tsl::GetDataDependencyFilepath(
+      "runtime/libs/ifrt/testdata/simple.mlir");
+
+  StableHloLoader loader;
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      loader.LoadFromFile(kMlirPath).value();
+  ASSERT_TRUE(module);
+
+  mlir::Builder builder(module->getContext());
+  mlir::NamedAttrList fe_attrs;
+  fe_attrs.set(builder.getStringAttr("_xla_compute_type"),
+               builder.getStringAttr("dense"));
+  module.get()->setAttr("mhlo.frontend_attributes",
+                        fe_attrs.getDictionary(module->getContext()));
+
+  auto mock_client = std::make_shared<xla::ifrt::MockClient>();
+  auto mock_compiler = std::make_shared<xla::ifrt::MockCompiler>();
+  auto mock_device = std::make_shared<xla::ifrt::MockDevice>();
+  tsl::RCReference<xla::ifrt::MockDeviceList> mock_device_list =
+      tsl::MakeRef<xla::ifrt::MockDeviceList>();
+  xla::ifrt::DeviceListRef mock_device_list_ref =
+      xla::ifrt::RCReferenceWrapper<xla::ifrt::DeviceList>(mock_device_list);
+  std::vector<xla::ifrt::Device*> devices = {mock_device.get()};
+  ON_CALL(*mock_device_list, devices())
+      .WillByDefault(Return(absl::MakeConstSpan(devices)));
+  ON_CALL(*mock_device_list, AddressableDeviceList())
+      .WillByDefault(Return(mock_device_list.get()));
+
+  EXPECT_CALL(*mock_client, GetDefaultCompiler())
+      .WillOnce(Return(mock_compiler.get()));
+  xla::DeviceAssignment default_da(1, 1);
+  default_da(0, 0) = 0;
+  EXPECT_CALL(*mock_client, LookupDevice(xla::ifrt::DeviceId(0)))
+      .WillOnce(Return(mock_device.get()));
+  EXPECT_CALL(*mock_client,
+              MakeDeviceList(testing::ElementsAre(mock_device.get())))
+      .WillOnce(Return(mock_device_list_ref));
+  EXPECT_CALL(*mock_client, platform_id())
+      .WillRepeatedly(Return(xla::PjRtPlatformId(xla::TpuId())));
+
+  BuildIfrtExecutableOptions options;
+  options.num_replicas = 1;
+  options.num_cores_per_replica = 1;
+  options.device_assignment = default_da;
+
+  std::unique_ptr<xla::ifrt::CompileOptions> captured_ifrt_options;
+  EXPECT_CALL(*mock_compiler, CompileAndLoad(_, _))
+      .WillOnce([&](std::unique_ptr<xla::ifrt::Program> program,
+                    std::unique_ptr<xla::ifrt::CompileOptions> ifrt_options) {
+        captured_ifrt_options = std::move(ifrt_options);
+        return xla::ifrt::LoadedExecutableRef(
+            std::make_unique<xla::ifrt::MockLoadedExecutable>());
+      });
+
+  ASSERT_OK(BuildIfrtExecutable(module.get(), options, mock_client,
+                                /*persistent_compilation_cache=*/nullptr));
+  auto* xla_ifrt_options = xla::ifrt::dyn_cast<xla::ifrt::XlaCompileOptions>(
+      captured_ifrt_options.get());
+  ASSERT_NE(xla_ifrt_options, nullptr);
+
+  EXPECT_THAT(
+      xla_ifrt_options->compile_options.env_option_overrides,
+      testing::IsSupersetOf({
+          std::pair<std::string, xla::CompileOptions::OptionOverride>(
+              "xla_tpu_enable_concurrent_sparse_core_offloading", false),
+          std::pair<std::string, xla::CompileOptions::OptionOverride>(
+              "xla_tpu_enable_offloading_copy_to_sparsecore", false),
+          std::pair<std::string, xla::CompileOptions::OptionOverride>(
+              "xla_tpu_enable_offloading_scatter_to_sparsecore", false),
+          std::pair<std::string, xla::CompileOptions::OptionOverride>(
+              "xla_tpu_offload_gather_to_sparsecore", false),
+      }));
 }
 
 }  // namespace
