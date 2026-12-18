@@ -307,9 +307,30 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "model_config_poller",
+    srcs = ["model_config_poller.cc"],
+    hdrs = ["model_config_poller.h"],
+    deps = [
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@com_google_protobuf//:protobuf",
+        "@xla//xla/tsl/platform:env",
+        "@xla_serving//protos/grpc:model_server_config_cc_proto",
+    ],
+)
+
 XLA_SERVING_CALLBACK_GRPC_SERVER_JAX_DEPS = [
     ":flags",
     ":grpc_status_utils",
+    "@abseil-cpp//absl/base:core_headers",
     "@abseil-cpp//absl/base:nullability",
     "@abseil-cpp//absl/cleanup",
     "@abseil-cpp//absl/container:flat_hash_map",
@@ -321,6 +342,7 @@ XLA_SERVING_CALLBACK_GRPC_SERVER_JAX_DEPS = [
     "@abseil-cpp//absl/status",
     "@abseil-cpp//absl/status:statusor",
     "@abseil-cpp//absl/strings",
+    "@abseil-cpp//absl/synchronization",
     "@abseil-cpp//absl/time",
     "@grpc//:grpc++",
     "@xla_serving//runtime/core:allocator",
@@ -458,6 +480,7 @@ cc_library(
         ":ifrt_client_creator_hdr",
         "@abseil-cpp//absl/types:span",
         "@com_google_protobuf//:delimited_message_util",
+        "@com_google_protobuf//:differencer",
         "@xla//xla/pjrt/plugin/xla_cpu:cpu_static_registration",
     ],
 )
@@ -483,6 +506,7 @@ cc_library(
         ":ifrt_client_creator_hdr",
         "@abseil-cpp//absl/types:span",
         "@com_google_protobuf//:delimited_message_util",
+        "@com_google_protobuf//:differencer",
         "@xla//xla/pjrt/plugin/xla_gpu:gpu_static_registration",
         "@xla//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "@xla//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
@@ -506,6 +530,7 @@ cc_library(
         ":ifrt_client_creator_tpu",
         "@abseil-cpp//absl/types:span",
         "@com_google_protobuf//:delimited_message_util",
+        "@com_google_protobuf//:differencer",
         "@xla//xla/python:profiler_utils",
     ],
 )
