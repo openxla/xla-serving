@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/attributes.h"  // from @abseil-cpp
 #include "absl/base/nullability.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
@@ -34,10 +35,13 @@
 
 namespace xla_serving {
 
+// DEPRECATED: Use `ArenaH2DTransferExecutor` instead.
+//
 // Executor that groups and issues batched host-to-device transfers.
 // This implementation groups HostBuffers targeted for the same devices and
 // delegates them as a batched multi-slice allocation to the IFRT client.
-class BatchedH2DTransferExecutor : public H2DTransferExecutor {
+class ABSL_DEPRECATED("Use ArenaH2DTransferExecutor instead.")
+    BatchedH2DTransferExecutor : public H2DTransferExecutor {
  public:
   struct Options {};
 

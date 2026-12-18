@@ -1133,11 +1133,13 @@ cc_library(
     name = "batched_h2d_transfer_executor",
     srcs = ["batched_h2d_transfer_executor.cc"],
     hdrs = ["batched_h2d_transfer_executor.h"],
+    deprecation = "Use :arena_h2d_transfer_executor instead.",
     visibility = ["@xla_serving//runtime:__subpackages__"],
     deps = [
         ":h2d_transfer_executor",
         ":host_buffer",
         ":sharding_utils",
+        "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/container:inlined_vector",
