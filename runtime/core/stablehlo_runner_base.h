@@ -293,7 +293,7 @@ class StableHloRunnerBase {
     //    `malloc` calls on the inference hot path, this map pre-allocates and
     //    stores fully expanded vectors of ShardingRefs per device ID, allowing
     //    zero-allocation pointer slices (O(1) subspans) to be passed directly
-    //    to the batched H2DTransferExecutor.
+    //    to the H2DTransferExecutor.
     std::variant<std::monostate, ShardingList, PortableShardingMap>
         arg_shardings;
     // On-device shapes of the arguments, with the device's default layout,
