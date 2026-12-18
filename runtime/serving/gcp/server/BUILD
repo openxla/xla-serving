@@ -506,6 +506,7 @@ cc_library(
         ":ifrt_client_creator_tpu",
         "@abseil-cpp//absl/types:span",
         "@com_google_protobuf//:delimited_message_util",
+        "@xla//xla/python:profiler_utils",
     ],
 )
 

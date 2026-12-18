@@ -80,6 +80,11 @@
 #include "xla/tsl/platform/statusor.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
 #include "tsl/profiler/lib/traceme.h"  // from @tsl
+// clang-format off
+#if defined(PLATFORM_CLOUD_TPU)
+#include "xla/python/profiler_utils.h"  // from @xla
+#endif
+// clang-format on
 
 namespace xla_serving {
 namespace serving {
@@ -373,6 +378,17 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
   }
   LOG(INFO) << "PJRT plugin initialized for PJRT platform: '" << pjrt_platform
             << "'. Getting client.";
+  #if defined(PLATFORM_CLOUD_TPU)
+    // Registers libtpu's tracer, so that XProf captures from --xprof_port
+    // include TPU events. The internal build gets its tracers elsewhere.
+    // Each call adds a tracer to a process-wide registry, so register once.
+    TF_ASSIGN_OR_RETURN(const PJRT_Api* pjrt_api,
+                        pjrt::PjrtApi(pjrt_platform));
+    [[maybe_unused]] static bool profiler_registered = [pjrt_api] {
+      xla::RegisterProfiler(pjrt_api);
+      return true;
+    }();
+  #endif
 
   // `client` is declared before the thread pools so that, like the class
   // members, the pools are destroyed (and drained) before the client. The pools
