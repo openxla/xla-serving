@@ -57,9 +57,11 @@
 #include "runtime/libs/ifrt/serving_core_selector/serving_core_selector.h"  // from @xla_serving
 #include "xla/hlo/ir/hlo_sharding.h"  // from @xla
 #include "xla/layout.h"  // from @xla
+#include "xla/pjrt/common_pjrt_client.h"  // from @xla
 #include "xla/pjrt/pjrt_client.h"  // from @xla
 #include "xla/pjrt/pjrt_layout.h"  // from @xla
 #include "xla/pjrt/transpose.h"  // from @xla
+#include "xla/primitive_util.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
 #include "xla/python/ifrt/client.h"  // from @xla
 #include "xla/python/ifrt/device.h"  // from @xla
@@ -1003,7 +1005,36 @@ StableHloRunnerBase::DataConverter::ConvertInput(
 
   if (h2d_transfer_executor_ != nullptr) {
     arena_cell_->IncrementBy(1);
-    return h2d_transfer_executor_->ExecuteTransfer(inputs, shardings_span);
+    // Like the shardings, contiguous indices use a subspan without copying.
+    absl::Span<const std::shared_ptr<const xla::Shape>> all_cached_shapes =
+        executable_bundle.cached_arg_on_device_shapes;
+    absl::Span<const std::shared_ptr<const xla::Shape>> cached_shapes;
+    absl::InlinedVector<std::shared_ptr<const xla::Shape>, 16>
+        mixed_cached_shapes_storage;
+    if (!all_cached_shapes.empty() && !stablehlo_indices.empty() &&
+        absl::c_all_of(stablehlo_indices, [&](int idx) {
+          return idx >= 0 && idx < all_cached_shapes.size();
+        })) {
+      bool is_contiguous = true;
+      for (int i = 1; i < stablehlo_indices.size(); ++i) {
+        if (stablehlo_indices[i] != stablehlo_indices[0] + i) {
+          is_contiguous = false;
+          break;
+        }
+      }
+      if (is_contiguous) {
+        cached_shapes = all_cached_shapes.subspan(stablehlo_indices[0],
+                                                  stablehlo_indices.size());
+      } else {
+        mixed_cached_shapes_storage.reserve(stablehlo_indices.size());
+        for (int idx : stablehlo_indices) {
+          mixed_cached_shapes_storage.push_back(all_cached_shapes[idx]);
+        }
+        cached_shapes = mixed_cached_shapes_storage;
+      }
+    }
+    return h2d_transfer_executor_->ExecuteTransfer(inputs, shardings_span,
+                                                   cached_shapes);
   }
 
   default_cell_->IncrementBy(1);
@@ -1185,6 +1216,81 @@ bool StableHloRunnerBase::IsPortableExecutable() const {
   return serving_core_selector_ != nullptr &&
          assigned_devices_->num_replicas == 1 &&
          assigned_devices_->num_cores_per_replica == 1;
+}
+
+absl::Status StableHloRunnerBase::CacheArgOnDeviceShapes(
+    CachedExecutableBundle& executable_bundle) const {
+  executable_bundle.cached_arg_on_device_shapes.clear();
+  if (h2d_transfer_executor_ == nullptr) {
+    return absl::OkStatus();
+  }
+  auto* pjrt_compatible_client =
+      xla::ifrt::dyn_cast<xla::ifrt::PjRtCompatibleClient>(ifrt_client_.get());
+  auto* common_pjrt_client =
+      pjrt_compatible_client != nullptr
+          ? dynamic_cast<xla::CommonPjRtClient*>(
+                pjrt_compatible_client->pjrt_client())
+          : nullptr;
+  if (common_pjrt_client == nullptr) {
+    return absl::OkStatus();
+  }
+  // Devices of a portable executable are assumed to be of the same kind, so
+  // one device's shardings give the shapes for all of them.
+  absl::Span<const xla::ifrt::ShardingRef> shardings;
+  if (const auto* sharding_list =
+          std::get_if<CachedExecutableBundle::ShardingList>(
+              &executable_bundle.arg_shardings)) {
+    shardings = *sharding_list;
+  } else if (const auto* portable_map =
+                 std::get_if<CachedExecutableBundle::PortableShardingMap>(
+                     &executable_bundle.arg_shardings);
+             portable_map != nullptr && !portable_map->empty()) {
+    shardings = portable_map->begin()->second;
+  }
+  const std::vector<ArgSpec>& arg_specs = executable_bundle.io_spec.inputs;
+  TF_RET_CHECK(shardings.size() == arg_specs.size())
+      << "Executable has " << arg_specs.size() << " arguments but "
+      << shardings.size() << " argument shardings.";
+
+  std::vector<std::shared_ptr<const xla::Shape>> on_device_shapes(
+      arg_specs.size());
+  for (int i = 0; i < arg_specs.size(); ++i) {
+    const xla::ifrt::ShardingRef& sharding = shardings[i];
+    absl::StatusOr<xla::ifrt::Shape> shape = arg_specs[i].TryGetIfrtShape();
+    absl::StatusOr<xla::PrimitiveType> primitive_type =
+        xla::ifrt::ToPrimitiveType(arg_specs[i].dtype);
+    // Leave the entry null for non-array arguments and if the shape depends on
+    // the request.
+    if (!shape.ok() || !primitive_type.ok() ||
+        !xla::primitive_util::IsArrayType(*primitive_type) ||
+        sharding == nullptr || !sharding->IsFullyReplicated() ||
+        !sharding->memory_kind().is_default()) {
+      continue;
+    }
+    absl::Span<xla::ifrt::Device* const> devices =
+        sharding->devices()->AddressableDeviceList()->devices();
+    auto* pjrt_device =
+        devices.empty()
+            ? nullptr
+            : xla::ifrt::dyn_cast<xla::ifrt::PjRtCompatibleDevice>(devices[0]);
+    if (pjrt_device == nullptr || pjrt_device->pjrt_device() == nullptr) {
+      continue;
+    }
+    TF_ASSIGN_OR_RETURN(xla::PjRtMemorySpace * memory_space,
+                        pjrt_device->pjrt_device()->default_memory_space());
+    // Same as the shape that `ArenaH2DTransferExecutor` computes for the input.
+    xla::Shape xla_shape =
+        xla::ShapeUtil::MakeShape(*primitive_type, shape->dims());
+    TF_ASSIGN_OR_RETURN(
+        xla::Shape on_device_shape,
+        common_pjrt_client->MakeDefaultShapeForMemorySpace(
+            memory_space, xla_shape,
+            xla_shape.has_layout() ? &xla_shape.layout() : nullptr));
+    on_device_shapes[i] =
+        std::make_shared<const xla::Shape>(std::move(on_device_shape));
+  }
+  executable_bundle.cached_arg_on_device_shapes = std::move(on_device_shapes);
+  return absl::OkStatus();
 }
 
 absl::StatusOr<std::vector<std::optional<xla::ifrt::ArrayRef>>>

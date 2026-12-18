@@ -72,6 +72,8 @@
 #include "xla/debug_options_flags.h"  // from @xla
 #include "xla/hlo/ir/hlo_sharding.h"  // from @xla
 #include "xla/hlo/ir/tile_assignment.h"  // from @xla
+#include "xla/pjrt/common_pjrt_client.h"  // from @xla
+#include "xla/pjrt/pjrt_layout.h"  // from @xla
 #include "xla/pjrt/proto/compile_options.pb.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
 #include "xla/python/ifrt/device.h"  // from @xla
@@ -80,10 +82,14 @@
 #include "xla/python/ifrt/executable.h"  // from @xla
 #include "xla/python/ifrt/memory.h"  // from @xla
 #include "xla/python/ifrt/mock.h"  // from @xla
+#include "xla/python/ifrt/rtti.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/python/ifrt/test_util.h"  // from @xla
+#include "xla/python/pjrt_ifrt/pjrt_client.h"  // from @xla
 #include "xla/python/pjrt_ifrt/xla_sharding.h"  // from @xla
+#include "xla/shape.h"  // from @xla
+#include "xla/shape_util.h"  // from @xla
 #include "xla/tsl/concurrency/future.h"  // from @xla
 #include "xla/tsl/concurrency/ref_count.h"  // from @xla
 #include "xla/tsl/framework/serving_device_selector.h"  // from @xla
@@ -104,7 +110,9 @@ class MockH2DTransferExecutor : public H2DTransferExecutor {
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const xla_serving::HostBuffer> inputs,
-      absl::Span<const xla::ifrt::ShardingRef> input_shardings) const override {
+      absl::Span<const xla::ifrt::ShardingRef> input_shardings,
+      absl::Span<const std::shared_ptr<const xla::Shape>>
+          cached_on_device_shapes) const override {
     std::vector<xla::ifrt::ArrayRef> result;
     for (int i = 0; i < inputs.size(); ++i) {
       TF_ASSIGN_OR_RETURN(auto array_result,
@@ -125,7 +133,9 @@ class MockErrorH2DTransferExecutor : public H2DTransferExecutor {
  public:
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const xla_serving::HostBuffer> inputs,
-      absl::Span<const xla::ifrt::ShardingRef> input_shardings) const override {
+      absl::Span<const xla::ifrt::ShardingRef> input_shardings,
+      absl::Span<const std::shared_ptr<const xla::Shape>>
+          cached_on_device_shapes) const override {
     return absl::InternalError("Simulated Arena Transfer Failure");
   }
 };
@@ -3683,7 +3693,9 @@ class SingleArrayH2DTransferExecutor : public H2DTransferExecutor {
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const HostBuffer> inputs,
-      absl::Span<const xla::ifrt::ShardingRef> input_shardings) const override {
+      absl::Span<const xla::ifrt::ShardingRef> input_shardings,
+      absl::Span<const std::shared_ptr<const xla::Shape>>
+          cached_on_device_shapes) const override {
     if (array_ == nullptr) {
       return absl::FailedPreconditionError(
           "SingleArrayH2DTransferExecutor can only be invoked once.");
@@ -3775,6 +3787,113 @@ TEST_F(StableHloRunnerAotTest,
   execute_done.WaitForNotification();
   ASSERT_THAT(execute_result, absl_testing::IsOk());
   ASSERT_EQ(execute_result->size(), 1);
+}
+
+// Records the on-device shapes that every transfer is given, and returns
+// `array` for every input.
+class ShapeRecordingH2DTransferExecutor : public H2DTransferExecutor {
+ public:
+  explicit ShapeRecordingH2DTransferExecutor(xla::ifrt::ArrayRef array)
+      : array_(std::move(array)) {}
+
+  absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
+      absl::Span<const HostBuffer> inputs,
+      absl::Span<const xla::ifrt::ShardingRef> input_shardings,
+      absl::Span<const std::shared_ptr<const xla::Shape>>
+          cached_on_device_shapes) const override {
+    received_on_device_shapes_.emplace_back(cached_on_device_shapes.begin(),
+                                            cached_on_device_shapes.end());
+    return std::vector<xla::ifrt::ArrayRef>(inputs.size(), array_);
+  }
+
+  const std::vector<std::vector<std::shared_ptr<const xla::Shape>>>&
+  received_on_device_shapes() const {
+    return received_on_device_shapes_;
+  }
+
+ private:
+  xla::ifrt::ArrayRef array_;
+  mutable std::vector<std::vector<std::shared_ptr<const xla::Shape>>>
+      received_on_device_shapes_;
+};
+
+TEST_F(StableHloRunnerAotTest, ExecutePassesPrecomputedOnDeviceShapes) {
+  // Shapes are only cached for clients with a `CommonPjRtClient`.
+  auto* pjrt_client =
+      xla::ifrt::dyn_cast<xla::ifrt::PjRtCompatibleClient>(ifrt_client.get());
+  if (pjrt_client == nullptr ||
+      dynamic_cast<xla::CommonPjRtClient*>(pjrt_client->pjrt_client()) ==
+          nullptr) {
+    GTEST_SKIP() << "The client is not a CommonPjRtClient.";
+  }
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::ifrt::DeviceListRef device_list,
+      xla::ifrt::test_util::GetDevices(ifrt_client.get(), {0}));
+  ShapeRecordingH2DTransferExecutor h2d_executor(
+      tsl::MakeRef<::testing::NiceMock<xla::ifrt::MockArray>>());
+
+  auto mock_exec =
+      std::make_unique<::testing::NiceMock<xla::ifrt::MockLoadedExecutable>>();
+  ON_CALL(*mock_exec, client()).WillByDefault(Return(ifrt_client.get()));
+  ON_CALL(*mock_exec, name()).WillByDefault(Return("mock_exec"));
+  ON_CALL(*mock_exec, devices()).WillByDefault(Return(device_list));
+  EXPECT_CALL(*mock_exec, Execute(_, _, _))
+      .Times(2)
+      .WillRepeatedly(
+          [](absl::Span<xla::ifrt::ArrayRef> args,
+             const xla::ifrt::LoadedExecutable::ExecuteOptions& options,
+             std::optional<xla::ifrt::DeviceListRef> devices) {
+            xla::ifrt::LoadedExecutable::ExecuteResult result;
+            result.status = tsl::Future<>(absl::OkStatus());
+            result.outputs = {
+                tsl::MakeRef<::testing::NiceMock<xla::ifrt::MockArray>>()};
+            return result;
+          });
+
+  ArgSpec arg_spec{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                   .shape = ArgShape({2, 2}),
+                   .ifrt_shape = xla::ifrt::Shape({2, 2}),
+                   .sharding = xla::HloSharding::Replicate()};
+  std::vector<xla::ifrt::LoadedExecutableRef> executables;
+  executables.push_back(xla::ifrt::LoadedExecutableRef(std::move(mock_exec)));
+  StableHloRunnerAotOptions options{
+      .base_options = {
+          .client = ifrt_client,
+          .thread_pool = thread_pool.get(),
+          .ifrt_loaded_variable_registry = &ifrt_loaded_variable_registry,
+          .weights = {},
+          .assigned_devices = assigned_devices,
+          .h2d_transfer_executor = &h2d_executor,
+      },
+      .executables = std::move(executables),
+      .stablehlo = CreateMockStableHloTestHelper(
+          /*module_kept_var_indices=*/{{0}},
+          {StableHloIOSpec{.inputs = {arg_spec}, .outputs = {arg_spec}}},
+          /*num_weights=*/0),
+      .aot_memory_regions = {},
+  };
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<AotStableHloRunner> runner,
+                          AotStableHloRunner::Create(std::move(options)));
+
+  std::vector<xla_serving::Value> values = {xla_serving::Value(
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f}, xla::ifrt::Shape({2, 2})))};
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_THAT(
+        runner->Execute(values,
+                        StableHloRunnerBase::ExecuteOptions::AllDevice(1),
+                        RunContext{}),
+        absl_testing::IsOk());
+  }
+
+  // Both requests get the shape that was computed when the executable was
+  // loaded.
+  const auto& received = h2d_executor.received_on_device_shapes();
+  ASSERT_EQ(received.size(), 2);
+  ASSERT_EQ(received[0].size(), 1);
+  ASSERT_NE(received[0][0], nullptr);
+  EXPECT_EQ(received[0][0]->element_type(), xla::F32);
+  EXPECT_THAT(received[0][0]->dimensions(), ::testing::ElementsAre(2, 2));
+  EXPECT_THAT(received[1], ::testing::ElementsAre(received[0][0]));
 }
 
 //===----------------------------------------------------------------------===//

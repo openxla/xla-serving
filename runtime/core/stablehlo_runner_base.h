@@ -58,6 +58,7 @@
 #include "xla/python/ifrt/memory.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
 #include "xla/python/ifrt/sharding.h"  // from @xla
+#include "xla/shape.h"  // from @xla
 #include "xla/tsl/concurrency/future.h"  // from @xla
 #include "xla/tsl/framework/serving_device_selector.h"  // from @xla
 #include "xla/tsl/lib/monitoring/counter.h"  // from @xla
@@ -295,6 +296,13 @@ class StableHloRunnerBase {
     //    to the batched H2DTransferExecutor.
     std::variant<std::monostate, ShardingList, PortableShardingMap>
         arg_shardings;
+    // On-device shapes of the arguments, with the device's default layout,
+    // indexed like `arg_shardings` and computed once when the bundle is
+    // created. An entry is null for a non-array argument or if the shape
+    // depends on the request (dynamic shape, tiled sharding, or non-default
+    // memory kind). Empty if the runner has no H2D transfer executor. Portable
+    // executables use one device's shapes for all devices.
+    std::vector<std::shared_ptr<const xla::Shape>> cached_arg_on_device_shapes;
     // Cached IFRT shardings for the model outputs.
     // To enforce mutual exclusivity between fixed and portable execution modes,
     // this field holds one of three states:
@@ -554,6 +562,12 @@ class StableHloRunnerBase {
   absl::Status Init(tsl::thread::ThreadPool* absl_nonnull thread_pool);
   // Returns true if the executable is portable.
   bool IsPortableExecutable() const;
+
+  // Fills `executable_bundle.cached_arg_on_device_shapes`. Requires
+  // `arg_shardings` to be set. Returns an error if a shape that does not
+  // depend on the request fails to compute.
+  absl::Status CacheArgOnDeviceShapes(
+      CachedExecutableBundle& executable_bundle) const;
 
   // Returns the arrays to pass as the executable's input-aliased output
   // arguments.

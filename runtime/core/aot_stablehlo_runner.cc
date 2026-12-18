@@ -284,6 +284,7 @@ absl::Status AotStableHloRunner::PopulateAotExecutableCache(
       }
       executable_bundle->output_shardings = std::move(output_list);
     }
+    TF_RETURN_IF_ERROR(CacheArgOnDeviceShapes(*executable_bundle));
 
     tsl::Promise<SharedCachedExecutableBundle> promise;
     tsl::Future<SharedCachedExecutableBundle> future;

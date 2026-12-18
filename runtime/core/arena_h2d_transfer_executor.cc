@@ -77,7 +77,8 @@ constexpr int64_t AlignUp(int64_t value, size_t alignment) {
 // with its resolved on-device shape and byte size.
 struct DeviceArenaEntry {
   // Canonical on-device shape with memory-space default layout populated.
-  xla::Shape on_device_shape;
+  // Shared so that a cached shape is reused without a copy.
+  std::shared_ptr<const xla::Shape> on_device_shape;
   // Size in bytes of `on_device_shape` in device memory (queried via
   // `CommonPjRtClient::GetOnDeviceBytesCount`).
   int64_t on_device_bytes;
@@ -177,12 +178,28 @@ absl::StatusOr<xla::ifrt::ShardingRef> NormalizeSharding(
   return sharding;
 }
 
+// Returns whether `on_device_shape` is a static array shape with a layout and
+// has the element type and dimensions of `input`.
+bool MatchesInput(const xla::Shape& on_device_shape, const HostBuffer& input) {
+  if (!on_device_shape.IsArray() || !on_device_shape.is_static() ||
+      !on_device_shape.has_layout()) {
+    return false;
+  }
+  absl::StatusOr<xla::PrimitiveType> primitive_type =
+      xla::ifrt::ToPrimitiveType(input.dtype());
+  return primitive_type.ok() &&
+         on_device_shape.element_type() == *primitive_type &&
+         on_device_shape.dimensions() == input.shape().dims();
+}
+
 // Resolves `target_device`'s on-device shape and byte size for `source_buffer`
 // and appends the transfer entry and output slot to `*batches_by_device`.
+// Computes the shape from `source_buffer` if `cached_on_device_shape` is null.
 absl::Status AddDeviceArenaEntry(
     xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
     xla::ifrt::Device* absl_nonnull target_device, HostBuffer source_buffer,
-    int input_index, size_t shard_index,
+    std::shared_ptr<const xla::Shape> cached_on_device_shape, int input_index,
+    size_t shard_index,
     absl::flat_hash_map<xla::PjRtDevice*, DeviceBatch>* absl_nonnull
         batches_by_device) {
   xla::ifrt::PjRtCompatibleDevice* pjrt_compatible_device =
@@ -194,18 +211,24 @@ absl::Status AddDeviceArenaEntry(
   xla::PjRtDevice* pjrt_device = pjrt_compatible_device->pjrt_device();
   TF_ASSIGN_OR_RETURN(xla::PjRtMemorySpace * memory_space,
                       pjrt_device->default_memory_space());
-  TF_ASSIGN_OR_RETURN(xla::PrimitiveType primitive_type,
-                      xla::ifrt::ToPrimitiveType(source_buffer.dtype()));
-  xla::Shape shard_xla_shape = xla::ShapeUtil::MakeShape(
-      primitive_type, source_buffer.shape().dims());
-  TF_ASSIGN_OR_RETURN(
-      xla::Shape on_device_shape,
-      common_pjrt_client->MakeDefaultShapeForMemorySpace(
-          memory_space, shard_xla_shape,
-          shard_xla_shape.has_layout() ? &shard_xla_shape.layout() : nullptr));
+  std::shared_ptr<const xla::Shape> on_device_shape =
+      std::move(cached_on_device_shape);
+  if (on_device_shape == nullptr) {
+    TF_ASSIGN_OR_RETURN(xla::PrimitiveType primitive_type,
+                        xla::ifrt::ToPrimitiveType(source_buffer.dtype()));
+    xla::Shape shard_xla_shape = xla::ShapeUtil::MakeShape(
+        primitive_type, source_buffer.shape().dims());
+    TF_ASSIGN_OR_RETURN(
+        xla::Shape shape,
+        common_pjrt_client->MakeDefaultShapeForMemorySpace(
+            memory_space, shard_xla_shape,
+            shard_xla_shape.has_layout() ? &shard_xla_shape.layout()
+                                         : nullptr));
+    on_device_shape = std::make_shared<const xla::Shape>(std::move(shape));
+  }
   TF_ASSIGN_OR_RETURN(int64_t on_device_bytes,
                       common_pjrt_client->GetOnDeviceBytesCount(
-                          memory_space, on_device_shape));
+                          memory_space, *on_device_shape));
 
   DeviceBatch& batch = (*batches_by_device)[pjrt_device];
   batch.entries.push_back(DeviceArenaEntry{
@@ -224,10 +247,12 @@ absl::Status AddDeviceArenaEntry(
 // `sharding->devices()->AddressableDeviceList()` order (matching
 // `PjRtArray::Create`) into `*batches_by_device`, and returns the number of
 // shards enqueued. Expects `sharding` to have been normalized by
-// `NormalizeSharding`.
+// `NormalizeSharding`. `cached_on_device_shape` is the shape of the whole
+// `input` or null. It applies to single-device and replicated shardings.
 absl::StatusOr<size_t> EnqueueInputShards(
     xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
     const HostBuffer& input, const xla::ifrt::ShardingRef& sharding,
+    const std::shared_ptr<const xla::Shape>& cached_on_device_shape,
     int input_index,
     absl::flat_hash_map<xla::PjRtDevice*, DeviceBatch>* absl_nonnull
         batches_by_device) {
@@ -244,10 +269,9 @@ absl::StatusOr<size_t> EnqueueInputShards(
       return absl::InvalidArgumentError(
           "Target sharding has no addressable devices.");
     }
-    TF_RETURN_IF_ERROR(AddDeviceArenaEntry(common_pjrt_client,
-                                           target_devices[0], input,
-                                           input_index, /*shard_index=*/0,
-                                           batches_by_device));
+    TF_RETURN_IF_ERROR(AddDeviceArenaEntry(
+        common_pjrt_client, target_devices[0], input, cached_on_device_shape,
+        input_index, /*shard_index=*/0, batches_by_device));
     return 1;
   }
 
@@ -269,10 +293,9 @@ absl::StatusOr<size_t> EnqueueInputShards(
           "Target sharding has no addressable devices.");
     }
     for (size_t k = 0; k < target_devices.size(); ++k) {
-      TF_RETURN_IF_ERROR(AddDeviceArenaEntry(common_pjrt_client,
-                                             target_devices[k], input,
-                                             input_index, k,
-                                             batches_by_device));
+      TF_RETURN_IF_ERROR(AddDeviceArenaEntry(
+          common_pjrt_client, target_devices[k], input, cached_on_device_shape,
+          input_index, k, batches_by_device));
     }
     return target_devices.size();
   }
@@ -290,10 +313,12 @@ absl::StatusOr<size_t> EnqueueInputShards(
           ") does not match addressable device count (", target_devices.size(),
           ")."));
     }
+    // Each tiled shard has its own shape, so none is cached.
     for (size_t k = 0; k < target_devices.size(); ++k) {
       TF_RETURN_IF_ERROR(AddDeviceArenaEntry(
           common_pjrt_client, target_devices[k], std::move(shard_views[k]),
-          input_index, k, batches_by_device));
+          /*cached_on_device_shape=*/nullptr, input_index, k,
+          batches_by_device));
     }
     return target_devices.size();
   }
@@ -336,14 +361,15 @@ absl::StatusOr<xla::HostMemoryAllocator::OwnedPtr> AllocateHostBuffer(
 // `CommonPjRtClient::DefineBuffer` otherwise.
 absl::StatusOr<std::shared_ptr<xla::PjRtBuffer>> MakeInputBuffer(
     xla::CommonPjRtClient* absl_nonnull common_pjrt_client,
-    bool use_undonatable_buffers, xla::Shape on_device_shape,
+    bool use_undonatable_buffers,
+    std::shared_ptr<const xla::Shape> on_device_shape,
     xla::PjRtMemorySpace* absl_nonnull memory_space,
     xla::PjRtRawBufferRef raw_buffer,
     absl::InlinedVector<xla::PjRtDeviceEventRef, 2> definition_events) {
   if (use_undonatable_buffers) {
     return std::make_shared<xla::UndonatableCommonPjRtBuffer>(
-        std::make_shared<const xla::Shape>(std::move(on_device_shape)),
-        std::move(raw_buffer), std::move(definition_events), memory_space);
+        std::move(on_device_shape), std::move(raw_buffer),
+        std::move(definition_events), memory_space);
   }
   TF_ASSIGN_OR_RETURN(
       std::unique_ptr<xla::PjRtBuffer> buffer,
@@ -432,7 +458,7 @@ TransferEntriesToDevice(
       }
       TF_RETURN_IF_ERROR(common_pjrt_client->Linearize(
           absl::MakeSpan(arena_destination, slice.size),
-          entry.source_buffer.base(), byte_strides, entry.on_device_shape,
+          entry.source_buffer.base(), byte_strides, *entry.on_device_shape,
           /*dynamic_sizes=*/{}, memory_space));
     }
 
@@ -469,12 +495,12 @@ TransferEntriesToDevice(
     TF_ASSIGN_OR_RETURN(
         xla::PjRtDeviceEventRef copy_event,
         common_pjrt_client->LinearizeHostBufferInto(
-            entry.source_buffer.base(), entry.on_device_shape.element_type(),
-            entry.on_device_shape.dimensions(),
+            entry.source_buffer.base(), entry.on_device_shape->element_type(),
+            entry.on_device_shape->dimensions(),
             entry.source_buffer.byte_strides(),
             xla::PjRtClient::HostBufferSemantics::
                 kImmutableUntilTransferCompletes,
-            [source_buffer = entry.source_buffer]() {}, entry.on_device_shape,
+            [source_buffer = entry.source_buffer]() {}, *entry.on_device_shape,
             sliced_buffer));
     TF_ASSIGN_OR_RETURN(
         result[entry_idx],
@@ -564,9 +590,16 @@ ArenaH2DTransferExecutor::ArenaH2DTransferExecutor(
 absl::StatusOr<std::vector<xla::ifrt::ArrayRef>>
 ArenaH2DTransferExecutor::ExecuteTransfer(
     absl::Span<const HostBuffer> inputs,
-    absl::Span<const xla::ifrt::ShardingRef> input_shardings) const {
+    absl::Span<const xla::ifrt::ShardingRef> input_shardings,
+    absl::Span<const std::shared_ptr<const xla::Shape>> cached_on_device_shapes)
+    const {
   if (inputs.size() != input_shardings.size()) {
     return absl::InvalidArgumentError("inputs and shardings size mismatch");
+  }
+  if (!cached_on_device_shapes.empty() &&
+      cached_on_device_shapes.size() != inputs.size()) {
+    return absl::InvalidArgumentError(
+        "cached_on_device_shapes must be empty or have one entry per input");
   }
   if (inputs.empty()) {
     return std::vector<xla::ifrt::ArrayRef>();
@@ -598,10 +631,23 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
 
     TF_ASSIGN_OR_RETURN(xla::ifrt::ShardingRef effective_sharding,
                         NormalizeSharding(sharding, client_));
+    // A cached shape that does not match its input is a caller bug.
+    std::shared_ptr<const xla::Shape> cached_on_device_shape;
+    if (!cached_on_device_shapes.empty() &&
+        cached_on_device_shapes[i] != nullptr) {
+      if (!MatchesInput(*cached_on_device_shapes[i], inputs[i])) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Cached on-device shape ",
+            xla::ShapeUtil::HumanStringWithLayout(*cached_on_device_shapes[i]),
+            " of input #", i, " does not match the input, of dtype ",
+            inputs[i].dtype(), " and shape ", inputs[i].shape(), "."));
+      }
+      cached_on_device_shape = cached_on_device_shapes[i];
+    }
     TF_ASSIGN_OR_RETURN(
         size_t num_shards,
         EnqueueInputShards(common_pjrt_client_, inputs[i], effective_sharding,
-                           i, &batches_by_device));
+                           cached_on_device_shape, i, &batches_by_device));
     arena_buffers[i].resize(num_shards);
     effective_shardings[i] = std::move(effective_sharding);
   }

@@ -519,6 +519,12 @@ StableHloRunner::LookUpOrCreateExecutable(
       }
       (*executable_bundle)->output_shardings = std::move(output_list);
     }
+    // The future is already cached, so set the promise for other waiters.
+    if (absl::Status status = CacheArgOnDeviceShapes(**executable_bundle);
+        !status.ok()) {
+      promise.Set(std::move(status));
+      return future;
+    }
   }
 
   promise.Set(std::move(executable_bundle));

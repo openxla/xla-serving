@@ -62,8 +62,11 @@
 #include "xla/python/pjrt_ifrt/pjrt_array.h"  // from @xla
 #include "xla/python/pjrt_ifrt/pjrt_client.h"  // from @xla
 #include "xla/python/pjrt_ifrt/pjrt_device.h"  // from @xla
+#include "xla/python/pjrt_ifrt/pjrt_dtype.h"  // from @xla
 #include "xla/python/pjrt_ifrt/xla_sharding.h"  // from @xla
 #include "xla/service/device_assignment.h"  // from @xla
+#include "xla/shape.h"  // from @xla
+#include "xla/shape_util.h"  // from @xla
 #include "xla/tsl/platform/env.h"  // from @xla
 #include "xla/tsl/platform/statusor.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
@@ -1532,6 +1535,156 @@ ENTRY main {
   TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> large_out,
                           outputs[0][1]->ToLiteral().Await());
   EXPECT_EQ(*large_out, xla::LiteralUtil::CreateR1<float>(expected_large));
+}
+
+// Returns the canonical on-device shape of a `dtype` array with `dims` in the
+// default memory space of `device`, as a runner would precompute it.
+absl::StatusOr<std::shared_ptr<const xla::Shape>> MakeOnDeviceShapeForTest(
+    xla::ifrt::Client* client, xla::ifrt::Device* device,
+    xla::ifrt::DType dtype, absl::Span<const int64_t> dims) {
+  auto* pjrt_client =
+      xla::ifrt::dyn_cast<xla::ifrt::PjRtCompatibleClient>(client);
+  auto* common_client =
+      dynamic_cast<xla::CommonPjRtClient*>(pjrt_client->pjrt_client());
+  auto* pjrt_device = xla::ifrt::dyn_cast<xla::ifrt::PjRtCompatibleDevice>(device);
+  TF_ASSIGN_OR_RETURN(xla::PjRtMemorySpace * memory_space,
+                      pjrt_device->pjrt_device()->default_memory_space());
+  TF_ASSIGN_OR_RETURN(xla::PrimitiveType primitive_type,
+                      xla::ifrt::ToPrimitiveType(dtype));
+  xla::Shape shape = xla::ShapeUtil::MakeShape(primitive_type, dims);
+  TF_ASSIGN_OR_RETURN(xla::Shape on_device_shape,
+                      common_client->MakeDefaultShapeForMemorySpace(
+                          memory_space, shape, &shape.layout()));
+  return std::make_shared<const xla::Shape>(std::move(on_device_shape));
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, TransfersWithPrecomputedOnDeviceShapes) {
+  ASSERT_GE(device_list_->devices().size(), 2);
+  ArenaH2DTransferExecutor::Options options;
+  // Transfers `large` individually and coalesces the others.
+  options.individual_transfer_threshold_in_bytes = 1024;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       options));
+
+  xla::ifrt::Device* device = device_list_->devices()[0];
+  xla::ifrt::ShardingRef single_device =
+      xla::ifrt::SingleDeviceSharding::Create(device, xla::ifrt::MemoryKind());
+  xla::ifrt::ShardingRef replicated = xla::ifrt::HloSharding::Create(
+      device_list_, xla::ifrt::MemoryKind(), xla::HloSharding::Replicate());
+  HostBuffer small =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f}, xla::ifrt::Shape({2, 2}));
+  std::vector<float> large_values(1024);
+  std::iota(large_values.begin(), large_values.end(), 0.0f);
+  HostBuffer large = AsHostBuffer<float>(large_values, xla::ifrt::Shape({1024}));
+  HostBuffer replicated_input =
+      AsHostBuffer<int32_t>({10, 20, 30}, xla::ifrt::Shape({3}));
+  std::vector<HostBuffer> inputs = {small, large, replicated_input};
+  std::vector<xla::ifrt::ShardingRef> shardings = {single_device, single_device,
+                                                   replicated};
+
+  std::vector<std::shared_ptr<const xla::Shape>> on_device_shapes;
+  for (const HostBuffer& input : inputs) {
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<const xla::Shape> on_device_shape,
+        MakeOnDeviceShapeForTest(client_.get(), device, input.dtype(),
+                                 input.shape().dims()));
+    on_device_shapes.push_back(std::move(on_device_shape));
+  }
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla::ifrt::ArrayRef> results,
+      executor->ExecuteTransfer(inputs, shardings, on_device_shapes));
+  ASSERT_EQ(results.size(), 3);
+  ExpectAllShardsEq(*results[0], small, {device});
+  ExpectAllShardsEq(*results[1], large, {device});
+  ExpectAllShardsEq(*results[2], replicated_input, device_list_->devices());
+  // The buffers use the precomputed shapes.
+  for (int i = 0; i < 2; ++i) {
+    auto* array = xla::ifrt::dyn_cast<xla::ifrt::PjRtArray>(results[i].get());
+    ASSERT_NE(array, nullptr);
+    EXPECT_EQ(array->pjrt_buffers()[0]->on_device_shape(),
+              *on_device_shapes[i]);
+  }
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, ComputesShapesForNullCachedShapes) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       ArenaH2DTransferExecutor::Options()));
+  xla::ifrt::Device* device = device_list_->devices()[0];
+  xla::ifrt::ShardingRef sharding =
+      xla::ifrt::SingleDeviceSharding::Create(device, xla::ifrt::MemoryKind());
+  HostBuffer in0 =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f}, xla::ifrt::Shape({2, 2}));
+  HostBuffer in1 = AsHostBuffer<int32_t>({5, 6}, xla::ifrt::Shape({2}));
+  // Only `in0` has a cached shape.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<const xla::Shape> in0_shape,
+      MakeOnDeviceShapeForTest(client_.get(), device, in0.dtype(),
+                               in0.shape().dims()));
+  std::vector<std::shared_ptr<const xla::Shape>> cached_shapes = {in0_shape,
+                                                                  nullptr};
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla::ifrt::ArrayRef> results,
+      executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
+                                cached_shapes));
+  ASSERT_EQ(results.size(), 2);
+  ExpectAllShardsEq(*results[0], in0, {device});
+  ExpectAllShardsEq(*results[1], in1, {device});
+}
+
+TEST_F(ArenaH2DTransferExecutorTest, RejectsInvalidCachedShapes) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<H2DTransferExecutor> executor,
+      ArenaH2DTransferExecutor::Create(client_.get(), thread_pool_.get(),
+                                       ArenaH2DTransferExecutor::Options()));
+  xla::ifrt::Device* device = device_list_->devices()[0];
+  xla::ifrt::ShardingRef sharding =
+      xla::ifrt::SingleDeviceSharding::Create(device, xla::ifrt::MemoryKind());
+  HostBuffer in0 =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f, 4.0f}, xla::ifrt::Shape({2, 2}));
+  HostBuffer in1 = AsHostBuffer<int32_t>({5, 6}, xla::ifrt::Shape({2}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<const xla::Shape> wrong_dims,
+      MakeOnDeviceShapeForTest(client_.get(), device, in0.dtype(), {4}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<const xla::Shape> wrong_dtype,
+      MakeOnDeviceShapeForTest(client_.get(), device, in1.dtype(),
+                               in0.shape().dims()));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<const xla::Shape> matching,
+      MakeOnDeviceShapeForTest(client_.get(), device, in0.dtype(),
+                               in0.shape().dims()));
+  xla::Shape dynamic_shape = *matching;
+  dynamic_shape.set_dynamic_dimension(0, true);
+  auto dynamic = std::make_shared<const xla::Shape>(std::move(dynamic_shape));
+  xla::Shape layoutless_shape = *matching;
+  layoutless_shape.clear_layout();
+  auto layoutless =
+      std::make_shared<const xla::Shape>(std::move(layoutless_shape));
+
+  // A cached shape must have the dimensions and element type of its input.
+  EXPECT_THAT(executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
+                                        {wrong_dims, nullptr}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
+                                        {wrong_dtype, nullptr}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  // A cached shape must be static and have a layout.
+  EXPECT_THAT(executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
+                                        {dynamic, nullptr}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
+                                        {layoutless, nullptr}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  // A non-empty span must have one entry per input.
+  EXPECT_THAT(
+      executor->ExecuteTransfer({in0, in1}, {sharding, sharding}, {nullptr}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace
