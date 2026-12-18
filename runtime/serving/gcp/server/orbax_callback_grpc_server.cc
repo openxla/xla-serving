@@ -17,9 +17,11 @@
 #include <chrono>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/base/nullability.h"  // from @abseil-cpp
 #include "absl/cleanup/cleanup.h"  // from @abseil-cpp
@@ -33,6 +35,7 @@
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/str_cat.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
+#include "absl/synchronization/mutex.h"  // from @abseil-cpp
 #include "absl/time/clock.h"  // from @abseil-cpp
 #include "absl/time/time.h"  // from @abseil-cpp
 #include "absl/types/span.h"  // from @abseil-cpp
@@ -53,6 +56,7 @@
 #include "runtime/kernel/kernel_io_data_type.h"  // from @xla_serving
 #include "google/protobuf/io/zero_copy_stream_impl_lite.h"
 #include "google/protobuf/util/delimited_message_util.h"
+#include "google/protobuf/util/message_differencer.h"
 #include "xla/tsl/lib/monitoring/counter.h"  // from @xla
 #include "xla/tsl/lib/monitoring/sampler.h"  // from @xla
 #include "xla/tsl/platform/file_system.h"  // from @xla
@@ -123,6 +127,15 @@ auto* const request_latency_metric = tsl::monitoring::Sampler<3>::New(
      "rpc_method", "status"},
     tsl::monitoring::Buckets::Explicit(kRequestLatencyBuckets));
 
+auto* const reload_count_metric = tsl::monitoring::Counter<1>::New(
+    "/xla_serving/external/model_reload_count",
+    "Counts model config reload attempts broken down by status.", "status");
+
+auto* const reload_latency_metric = tsl::monitoring::Sampler<1>::New(
+    {"/xla_serving/external/model_reload_latencies",
+     "Latencies for model config reload attempts in milliseconds.", "status"},
+    tsl::monitoring::Buckets::Explicit(kRequestLatencyBuckets));
+
 absl::Status ValidateModelServerConfig(const ModelServerConfig& config) {
   if (!config.has_model_config_list() ||
       config.model_config_list().configs().empty()) {
@@ -152,6 +165,19 @@ absl::Status ValidateModelServerConfig(const ModelServerConfig& config) {
     }
   }
   return absl::OkStatus();
+}
+
+bool IsModelConfigUnchanged(const ModelConfig& current_config,
+                            int64_t current_version,
+                            const ModelConfig& incoming_config) {
+  ModelConfig current_normalized = current_config;
+  current_normalized.set_version(current_version);
+  ModelConfig incoming_normalized = incoming_config;
+  if (!incoming_normalized.has_version()) {
+    incoming_normalized.set_version(current_version);
+  }
+  return google::protobuf::util::MessageDifferencer::Equals(current_normalized,
+                                                  incoming_normalized);
 }
 
 #if ENABLE_TF == 1
@@ -285,6 +311,7 @@ OrbaxCallbackGrpcServer::OrbaxCallbackGrpcServer(
       model_cleanup_thread_pool_(std::make_unique<tsl::thread::ThreadPool>(
           tsl::Env::Default(), tsl::ThreadOptions(),
           "OrbaxModelCleanupThreadPool", /*num_threads=*/1)) {
+  absl::MutexLock lock(models_mutex_);
   models_.reserve(models.size());
   for (auto& [name, entry] : models) {
     models_[name] = MakeModelEntry(std::move(entry));
@@ -460,25 +487,151 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
       std::move(checkpoint_loader_thread_pool), std::move(host_allocator),
       options, std::move(orbax_platform)));
 
+  ModelMap initial_models;
+  initial_models.reserve(config.model_config_list().configs_size());
   for (const auto& model_config : config.model_config_list().configs()) {
     int64_t model_version =
         model_config.has_version() ? model_config.version() : 0;
     // TODO: Support loading and warming up models concurrently.
     TF_ASSIGN_OR_RETURN(std::shared_ptr<ModelEntry> entry,
                         server->LoadModel(model_config, model_version));
-    server->models_[model_config.name()] = std::move(entry);
+    initial_models[model_config.name()] = std::move(entry);
   }
 
   if (options.warmup_server) {
     for (const auto& model_config : config.model_config_list().configs()) {
-      auto it = server->models_.find(model_config.name());
-      if (it != server->models_.end()) {
+      auto it = initial_models.find(model_config.name());
+      if (it != initial_models.end()) {
         TF_RETURN_IF_ERROR(
             server->Warmup(*it->second, options.warmup_all_batch_sizes));
       }
     }
   }
+
+  {
+    absl::MutexLock lock(server->models_mutex_);
+    server->models_ = std::move(initial_models);
+  }
   return server;
+}
+
+absl::Status OrbaxCallbackGrpcServer::ReloadConfig(
+    const ModelServerConfig& config) {
+  absl::Time start_time = absl::Now();
+  absl::Status status = ReloadConfigInternal(config);
+  double latency_ms = absl::ToDoubleMilliseconds(absl::Now() - start_time);
+  std::string status_str = absl::StatusCodeToString(status.code());
+  reload_count_metric->GetCell(status_str)->IncrementBy(1);
+  reload_latency_metric->GetCell(status_str)->Add(latency_ms);
+  return status;
+}
+
+absl::Status OrbaxCallbackGrpcServer::ReloadConfigInternal(
+    const ModelServerConfig& config) {
+  TF_RETURN_IF_ERROR(ValidateModelServerConfig(config));
+  absl::MutexLock reload_lock(reload_mutex_);
+
+  struct ModelSnapshot {
+    ModelConfig requested_config;
+    int64_t serving_version = 0;
+  };
+  absl::flat_hash_map<std::string, ModelSnapshot> current_snapshots;
+  {
+    absl::MutexLock lock(models_mutex_);
+    current_snapshots.reserve(models_.size());
+    for (const auto& [name, entry] : models_) {
+      current_snapshots[name] = {entry->requested_config(),
+                                 entry->serving_version()};
+    }
+  }
+
+  // Validate version update constraints and build the Pass 1 load plan up front
+  // before mutating any model in `models_`.
+  struct LoadPlan {
+    const ModelConfig* config = nullptr;
+    int64_t target_version = 0;
+  };
+  std::vector<LoadPlan> models_to_load;
+  absl::flat_hash_set<absl::string_view> desired_names;
+  desired_names.reserve(config.model_config_list().configs_size());
+  for (const auto& model_config : config.model_config_list().configs()) {
+    desired_names.insert(model_config.name());
+    auto it = current_snapshots.find(model_config.name());
+    if (it == current_snapshots.end()) {
+      int64_t target_version =
+          model_config.has_version() ? model_config.version() : 0;
+      models_to_load.push_back({&model_config, target_version});
+      continue;
+    }
+    if (IsModelConfigUnchanged(it->second.requested_config,
+                               it->second.serving_version, model_config)) {
+      continue;
+    }
+    if (model_config.has_version() &&
+        model_config.version() == it->second.serving_version) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Updating config for model '", model_config.name(),
+          "' requires a new version distinct from the currently serving "
+          "version (",
+          it->second.serving_version, ")."));
+    }
+    if (!model_config.has_version() &&
+        it->second.serving_version == std::numeric_limits<int64_t>::max()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Cannot auto-increment version for model '", model_config.name(),
+          "' beyond max int64; specify an explicit version."));
+    }
+    int64_t target_version = model_config.has_version()
+                                 ? model_config.version()
+                                 : it->second.serving_version + 1;
+    models_to_load.push_back({&model_config, target_version});
+  }
+
+  // Pass 1: Load, optionally warm up, and swap each added or updated model
+  // immediately so retired entries can drain and free accelerator memory
+  // asynchronously before subsequent models load.
+  for (const LoadPlan& plan : models_to_load) {
+    const ModelConfig& model_config = *plan.config;
+    LOG(INFO) << "Loading model '" << model_config.name() << "' (version "
+              << plan.target_version << ") from " << model_config.base_path();
+    TF_ASSIGN_OR_RETURN(std::shared_ptr<ModelEntry> entry,
+                        LoadModel(model_config, plan.target_version));
+    if (options_.warmup_server) {
+      TF_RETURN_IF_ERROR(Warmup(*entry, options_.warmup_all_batch_sizes));
+    }
+
+    std::shared_ptr<ModelEntry> old_entry;
+    {
+      absl::MutexLock lock(models_mutex_);
+      old_entry =
+          std::exchange(models_[model_config.name()], std::move(entry));
+    }
+  }
+
+  // Pass 2: Erase removed models only after Pass 1 succeeds so the server is
+  // never briefly empty on a sole-model rename.
+  bool has_removals = false;
+  for (const auto& [name, _] : current_snapshots) {
+    if (!desired_names.contains(name)) {
+      has_removals = true;
+      break;
+    }
+  }
+  if (has_removals) {
+    std::vector<std::shared_ptr<ModelEntry>> removed;
+    {
+      absl::MutexLock lock(models_mutex_);
+      for (auto it = models_.begin(); it != models_.end();) {
+        if (!desired_names.contains(it->first)) {
+          removed.push_back(std::move(it->second));
+          models_.erase(it++);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<std::unique_ptr<OrbaxCallbackGrpcServer>>
@@ -502,21 +655,35 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::Predict(
   absl::Time start_time = absl::Now();
 
   std::string model_name(request->model_spec().name());
-  if (model_name.empty()) {
-    if (models_.size() == 1) {
-      model_name = models_.begin()->first;
-    } else {
-      absl::Status status = absl::InvalidArgumentError(
-          "Model name not specified in request, and server has multiple "
-          "models loaded.");
-      double latency_ms = absl::ToDoubleMilliseconds(absl::Now() - start_time);
-      std::string status_str = absl::StatusCodeToString(status.code());
-      request_count_metric->GetCell("", "Predict", status_str)->IncrementBy(1);
-      request_latency_metric->GetCell("", "Predict", status_str)
-          ->Add(latency_ms);
-      reactor->Finish(ToGrpcStatus(status));
-      return reactor;
+  std::shared_ptr<ModelEntry> model_entry;
+  bool multiple_models_without_name = false;
+  {
+    absl::MutexLock lock(models_mutex_);
+    if (model_name.empty()) {
+      if (models_.size() == 1) {
+        model_name = models_.begin()->first;
+      } else {
+        multiple_models_without_name = true;
+      }
     }
+    if (!multiple_models_without_name) {
+      if (auto it = models_.find(model_name); it != models_.end()) {
+        model_entry = it->second;
+      }
+    }
+  }
+
+  if (multiple_models_without_name) {
+    absl::Status status = absl::InvalidArgumentError(
+        "Model name not specified in request, and server has multiple "
+        "models loaded.");
+    double latency_ms = absl::ToDoubleMilliseconds(absl::Now() - start_time);
+    std::string status_str = absl::StatusCodeToString(status.code());
+    request_count_metric->GetCell("", "Predict", status_str)->IncrementBy(1);
+    request_latency_metric->GetCell("", "Predict", status_str)
+        ->Add(latency_ms);
+    reactor->Finish(ToGrpcStatus(status));
+    return reactor;
   }
 
   auto record_metrics = [start_time, model_name](const absl::Status& status) {
@@ -529,17 +696,13 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::Predict(
   };
 
   auto finish_sync = [&](const absl::Status& status,
-                         std::shared_ptr<ModelEntry>& model_entry) {
+                         std::shared_ptr<ModelEntry>& entry) {
     record_metrics(status);
-    model_entry.reset();
+    entry.reset();
     reactor->Finish(ToGrpcStatus(status));
     return reactor;
   };
 
-  std::shared_ptr<ModelEntry> model_entry;
-  if (auto it = models_.find(model_name); it != models_.end()) {
-    model_entry = it->second;
-  }
   if (model_entry == nullptr) {
     return finish_sync(
         absl::NotFoundError(absl::StrCat("Model not found: '", model_name,
@@ -714,8 +877,15 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::GetModelMetadata(
   absl::Status status = absl::OkStatus();
 
   std::string target_model_name(request->model_spec().name());
-  if (target_model_name.empty() && models_.size() == 1) {
-    target_model_name = models_.begin()->first;
+  std::shared_ptr<ModelEntry> model_entry;
+  {
+    absl::MutexLock lock(models_mutex_);
+    if (target_model_name.empty() && models_.size() == 1) {
+      target_model_name = models_.begin()->first;
+    }
+    if (auto it = models_.find(target_model_name); it != models_.end()) {
+      model_entry = it->second;
+    }
   }
 
   auto record_metrics_on_exit = absl::MakeCleanup([&]() {
@@ -729,10 +899,6 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::GetModelMetadata(
         ->Add(latency_ms);
   });
 
-  std::shared_ptr<ModelEntry> model_entry;
-  if (auto it = models_.find(target_model_name); it != models_.end()) {
-    model_entry = it->second;
-  }
   if (model_entry == nullptr) {
     status = absl::NotFoundError(
         absl::StrCat("Model not found or model name mismatch: [",
