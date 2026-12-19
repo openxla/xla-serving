@@ -24,6 +24,7 @@ import jax
 from jax import export as jax_export
 from jax import sharding as jax_sharding
 from jax.experimental import layout as jax_layout
+from jax.experimental import mesh_utils
 import jax.numpy as jnp
 import numpy as np
 
@@ -38,6 +39,20 @@ if "--xla_force_host_platform_device_count" not in os.environ.get(
   ).strip()
 
 
+def _mesh_sharding(
+    *spec: str | None,
+    axis_type: jax_sharding.AxisType = jax_sharding.AxisType.Auto,
+    memory_kind: str | None = None,
+) -> jax_sharding.NamedSharding:
+  """Builds a 2-device `NamedSharding` over axis `'b'`."""
+  mesh = jax_sharding.Mesh(
+      np.array(jax.devices()[:2]), ("b",), axis_types=(axis_type,)
+  )
+  return jax_sharding.NamedSharding(
+      mesh, jax_sharding.PartitionSpec(*spec), memory_kind=memory_kind
+  )
+
+
 def _build_plan(
     fn: Callable[..., Any],
     args_spec: Sequence[Any],
@@ -45,13 +60,15 @@ def _build_plan(
     *,
     num_weight_leaves: int | None = None,
     model_inputs_layout: Sequence[Any] | None = None,
+    num_input_aliased_output: int = 0,
     enable_input_r1: bool = True,
     enable_output_r1: bool = True,
 ) -> tpu_io_optimization.TpuIoOptimizationPlan | None:
   """Builds a `TpuIoOptimizationPlan` directly from `fn`."""
   if num_weight_leaves is None:
+    num_user_pos = len(args_spec) - int(num_input_aliased_output > 0)
     num_weight_leaves = (
-        len(jax.tree.leaves(args_spec[0])) if len(args_spec) >= 2 else 0
+        len(jax.tree.leaves(args_spec[0])) if num_user_pos >= 2 else 0
     )
   return tpu_io_optimization.build_tpu_io_optimization_plan(
       fn,
@@ -59,6 +76,7 @@ def _build_plan(
       kwargs_spec or {},
       num_weight_leaves=num_weight_leaves,
       model_inputs_layout=model_inputs_layout,
+      num_input_aliased_output=num_input_aliased_output,
       enable_input_r1_optimization=enable_input_r1,
       enable_output_r1_optimization=enable_output_r1,
   )
@@ -176,7 +194,6 @@ class TpuIoOptimizationPlanTest(parameterized.TestCase):
 
   def test_ineligible_exports_return_none(self):
     s1d = jax.ShapeDtypeStruct((4,), jnp.float32)
-    s2d = jax.ShapeDtypeStruct((2, 4), jnp.float32)
     self.assertIsNone(
         _build_plan(lambda params, x: x + params["w"], ({"w": s1d}, s1d))
     )
@@ -185,31 +202,6 @@ class TpuIoOptimizationPlanTest(parameterized.TestCase):
     )
     self.assertIsNone(
         _build_plan(lambda params, x: x * params["w"], ({"w": s1d}, sym_2d))
-    )
-
-    mesh = jax_sharding.Mesh(np.array(jax.devices()[:2]), ("b",))
-    two_dev = jax_sharding.NamedSharding(
-        mesh, jax_sharding.PartitionSpec("b", None)
-    )
-    sharded_2d = jax.ShapeDtypeStruct((2, 4), jnp.float32, sharding=two_dev)
-    self.assertIsNone(_build_plan(lambda params, x: x, ({}, sharded_2d)))
-    self.assertIsNone(
-        _build_plan(
-            jax.jit(
-                lambda params, x: x,
-                in_shardings=({}, two_dev),
-            ),
-            ({}, s2d),
-        )
-    )
-    self.assertIsNone(
-        _build_plan(
-            jax.jit(
-                lambda params, x: x,
-                out_shardings=two_dev,
-            ),
-            ({}, s2d),
-        )
     )
 
   def test_unused_user_input_is_skipped(self):
@@ -383,6 +375,122 @@ class TpuIoOptimizationPlanTest(parameterized.TestCase):
               ({}, jax.ShapeDtypeStruct((2, 4), jnp.float32)),
           ),
       ),
+      (
+          "explicit_mesh_axis",
+          lambda: (
+              jax.jit(
+                  lambda params, x: x,
+                  in_shardings=(
+                      {},
+                      _mesh_sharding(
+                          "b", None, axis_type=jax_sharding.AxisType.Explicit
+                      ),
+                  ),
+                  out_shardings=_mesh_sharding(
+                      "b", None, axis_type=jax_sharding.AxisType.Explicit
+                  ),
+              ),
+              ({}, jax.ShapeDtypeStruct((2, 4), jnp.float32)),
+          ),
+      ),
+      (
+          "mixed_axis_mesh_omitted_out_sharding",
+          lambda: (
+              jax.jit(lambda params, x: x + 1.0),
+              (
+                  {},
+                  jax.ShapeDtypeStruct(
+                      (2, 4),
+                      jnp.float32,
+                      sharding=jax_sharding.NamedSharding(
+                          jax_sharding.Mesh(
+                              np.array(jax.devices()[:4]).reshape((2, 2)),
+                              ("a", "e"),
+                              axis_types=(
+                                  jax_sharding.AxisType.Auto,
+                                  jax_sharding.AxisType.Explicit,
+                              ),
+                          ),
+                          jax_sharding.PartitionSpec(None, "e"),
+                      ),
+                  ),
+              ),
+          ),
+      ),
+      (
+          "empty_mesh_pinned_host",
+          lambda: (
+              lambda params, x: x + 1.0,
+              (
+                  {},
+                  jax.ShapeDtypeStruct(
+                      (2, 4),
+                      jnp.float32,
+                      sharding=jax_sharding.NamedSharding(
+                          jax_sharding.AbstractMesh((), ()),
+                          jax_sharding.PartitionSpec(),
+                          memory_kind="pinned_host",
+                      ),
+                  ),
+              ),
+          ),
+      ),
+      (
+          "unconstrained_partition_spec",
+          lambda: (
+              lambda params, x: x + 1.0,
+              (
+                  {},
+                  jax.ShapeDtypeStruct(
+                      (2, 4),
+                      jnp.float32,
+                      sharding=jax_sharding.NamedSharding(
+                          jax_sharding.Mesh(
+                              np.array(jax.devices()[:2]), ("b",)
+                          ),
+                          jax_sharding.PartitionSpec(
+                              "b", jax_sharding.PartitionSpec.UNCONSTRAINED
+                          ),
+                      ),
+                  ),
+              ),
+          ),
+      ),
+      (
+          "explicit_mesh_unreduced_spec",
+          lambda: (
+              lambda params, x: x,
+              (
+                  {},
+                  jax.ShapeDtypeStruct(
+                      (2, 4),
+                      jnp.float32,
+                      sharding=jax_sharding.NamedSharding(
+                          jax_sharding.Mesh(
+                              np.array(jax.devices()[:2]),
+                              ("b",),
+                              axis_types=(jax_sharding.AxisType.Explicit,),
+                          ),
+                          jax_sharding.PartitionSpec(
+                              None, None, unreduced={"b"}
+                          ),
+                      ),
+                  ),
+              ),
+          ),
+      ),
+      (
+          "kwargs_with_named_sharding",
+          lambda: (
+              lambda params, x: x + 1.0,
+              ({},),
+              {
+                  "x": jax.ShapeDtypeStruct(
+                      (2, 4), jnp.float32, sharding=_mesh_sharding("b", None)
+                  )
+              },
+          ),
+      ),
   )
   def test_unsupported_export_features_return_none(self, build_case):
     case = build_case()
@@ -405,6 +513,405 @@ class TpuIoOptimizationPlanTest(parameterized.TestCase):
     self.assertIsNotNone(plan)
     assert plan is not None
     self.assertEqual(plan.args_spec[1].shape, (8,))
+
+  def test_optimizes_single_device_kwargs(self):
+    plan = _build_plan(
+        lambda params, x: x + 1.0,
+        ({},),
+        {"x": jax.ShapeDtypeStruct((2, 4), jnp.float32)},
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.kwargs_spec["x"].shape, (8,))
+    out_eval = jax.eval_shape(
+        plan.wrapped_fn, *plan.args_spec, **plan.kwargs_spec
+    )
+    self.assertEqual(out_eval.shape, (8,))
+
+  def test_named_sharding_collapses_batch_and_skips_non_batch_axis(self):
+    mesh = jax_sharding.Mesh(
+        mesh_utils.create_device_mesh((4, 2)), ("b", "m")
+    )
+    batch_sharded = jax_sharding.NamedSharding(
+        mesh, jax_sharding.PartitionSpec("b", None, None, None)
+    )
+    non_batch_sharded = jax_sharding.NamedSharding(
+        mesh, jax_sharding.PartitionSpec("b", None, None, "m")
+    )
+    weight_sharded = jax_sharding.NamedSharding(
+        mesh, jax_sharding.PartitionSpec(None, "m")
+    )
+    jitted_fn = jax.jit(
+        lambda params, inp: (
+            jnp.einsum("nhwc,cm->nhwm", inp["batch"], params["w"])
+            + inp["non_batch"]
+        ),
+        in_shardings=(
+            {"w": weight_sharded},
+            {"batch": batch_sharded, "non_batch": non_batch_sharded},
+        ),
+        out_shardings=batch_sharded,
+    )
+    params_spec = {
+        "w": jax.ShapeDtypeStruct((2, 4), jnp.float32, sharding=weight_sharded)
+    }
+    inputs_spec = {
+        "batch": jax.ShapeDtypeStruct(
+            (4, 3, 5, 2), jnp.float32, sharding=batch_sharded
+        ),
+        "non_batch": jax.ShapeDtypeStruct(
+            (4, 3, 5, 4), jnp.float32, sharding=non_batch_sharded
+        ),
+    }
+    plan = _build_plan(jitted_fn, (params_spec, inputs_spec))
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1]["batch"].shape, (120,))
+    self.assertEqual(
+        plan.args_spec[1]["batch"].sharding.spec,
+        jax_sharding.PartitionSpec("b"),
+    )
+    self.assertEqual(plan.args_spec[1]["non_batch"].shape, (4, 3, 5, 4))
+    out_eval = jax.eval_shape(plan.wrapped_fn, *plan.args_spec)
+    self.assertEqual(out_eval.shape, (240,))
+    out_info = plan.wrapped_fn.trace(*plan.args_spec).out_info
+    self.assertEqual(out_info.sharding.spec, jax_sharding.PartitionSpec("b"))
+
+  @parameterized.named_parameters(
+      (
+          "spmd_omitted_out_sharding",
+          lambda: (
+              jax.jit(
+                  lambda params, x: x + params["w"],
+                  in_shardings=(
+                      {"w": _mesh_sharding()},
+                      _mesh_sharding("b", None),
+                  ),
+              ),
+              (
+                  {"w": jax.ShapeDtypeStruct((4,), jnp.float32)},
+                  jax.ShapeDtypeStruct(
+                      (2, 4), jnp.float32, sharding=_mesh_sharding("b", None)
+                  ),
+              ),
+          ),
+      ),
+      (
+          "spmd_omitted_in_and_out_sharding",
+          lambda: (
+              jax.jit(
+                  lambda params, x: x + params["w"],
+                  in_shardings=({"w": _mesh_sharding("b")}, None),
+              ),
+              (
+                  {"w": jax.ShapeDtypeStruct((4,), jnp.float32)},
+                  jax.ShapeDtypeStruct((2, 4), jnp.float32),
+              ),
+          ),
+      ),
+      (
+          "single_device_sharding",
+          lambda: (
+              jax.jit(
+                  lambda params, x: x + 1.0,
+                  in_shardings=(
+                      {},
+                      jax_sharding.make_single_device_sharding(
+                          jax.devices()[0]
+                      ),
+                  ),
+              ),
+              ({}, jax.ShapeDtypeStruct((2, 4), jnp.float32)),
+          ),
+      ),
+      (
+          "empty_mesh_named_sharding",
+          lambda: (
+              lambda params, x: x + 1.0,
+              (
+                  {},
+                  jax.ShapeDtypeStruct(
+                      (2, 4),
+                      jnp.float32,
+                      sharding=jax_sharding.NamedSharding(
+                          jax_sharding.AbstractMesh((), ()),
+                          jax_sharding.PartitionSpec(),
+                      ),
+                  ),
+              ),
+          ),
+      ),
+      (
+          "size_1_non_batch_axis",
+          lambda: (
+              jax.jit(
+                  lambda params, x: x + 1.0,
+                  in_shardings=(
+                      {},
+                      jax_sharding.NamedSharding(
+                          jax_sharding.Mesh(
+                              np.array(jax.devices()[:2]).reshape((2, 1)),
+                              ("b", "m"),
+                          ),
+                          jax_sharding.PartitionSpec("b", "m"),
+                      ),
+                  ),
+                  out_shardings=jax_sharding.NamedSharding(
+                      jax_sharding.Mesh(
+                          np.array(jax.devices()[:2]).reshape((2, 1)),
+                          ("b", "m"),
+                      ),
+                      jax_sharding.PartitionSpec("b", "m"),
+                  ),
+              ),
+              ({}, jax.ShapeDtypeStruct((2, 4), jnp.float32)),
+          ),
+      ),
+  )
+  def test_sharding_edge_cases(self, build_case):
+    plan = _build_plan(*build_case())
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1].shape, (8,))
+    self.assertTrue(plan.has_output_optimization)
+    self.assertEqual(
+        jax.eval_shape(plan.wrapped_fn, *plan.args_spec).shape, (8,)
+    )
+
+  def test_single_device_jit_sharding_overrides_spec_named_sharding(self):
+    dev = jax.devices()[0]
+    spec_sharding = jax_sharding.NamedSharding(
+        jax_sharding.Mesh(np.array([dev]), ("b",)),
+        jax_sharding.PartitionSpec("b", None),
+    )
+    plan = _build_plan(
+        jax.jit(
+            lambda params, x: x + 1.0,
+            in_shardings=({}, jax_sharding.SingleDeviceSharding(dev)),
+        ),
+        (
+            {},
+            jax.ShapeDtypeStruct((2, 4), jnp.float32, sharding=spec_sharding),
+        ),
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1].shape, (8,))
+    self.assertIsNone(plan.args_spec[1].sharding)
+
+  def test_explicit_mesh_omitted_pinned_host_output_returns_none(self):
+    mesh = jax_sharding.Mesh(
+        np.array(jax.devices()[:2]),
+        ("b",),
+        axis_types=(jax_sharding.AxisType.Explicit,),
+    )
+    with jax.set_mesh(mesh):
+      plan = _build_plan(
+          lambda params, x: (
+              x + 1.0,
+              jax.device_put(x, jax.memory.Space.Host),
+          ),
+          ({}, jax.ShapeDtypeStruct((2, 4), jnp.float32)),
+      )
+    self.assertIsNone(plan)
+
+  def test_multi_axis_tuple_sharding(self):
+    mesh = jax_sharding.Mesh(
+        mesh_utils.create_device_mesh((2, 2, 2)), ("b0", "b1", "m")
+    )
+    batch_tuple = jax_sharding.NamedSharding(
+        mesh, jax_sharding.PartitionSpec(("b0", "b1"), None)
+    )
+    non_batch_tuple = jax_sharding.NamedSharding(
+        mesh, jax_sharding.PartitionSpec("b0", ("b1", "m"))
+    )
+    plan = _build_plan(
+        jax.jit(
+            lambda params, inp: inp["batch"] + inp["non_batch"],
+            in_shardings=(
+                {},
+                {"batch": batch_tuple, "non_batch": non_batch_tuple},
+            ),
+            out_shardings=batch_tuple,
+        ),
+        (
+            {},
+            {
+                "batch": jax.ShapeDtypeStruct(
+                    (4, 4), jnp.float32, sharding=batch_tuple
+                ),
+                "non_batch": jax.ShapeDtypeStruct(
+                    (4, 4), jnp.float32, sharding=non_batch_tuple
+                ),
+            },
+        ),
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1]["batch"].shape, (16,))
+    self.assertEqual(
+        plan.args_spec[1]["batch"].sharding.spec,
+        jax_sharding.PartitionSpec(("b0", "b1")),
+    )
+    self.assertEqual(plan.args_spec[1]["non_batch"].shape, (4, 4))
+    self.assertEqual(
+        jax.eval_shape(plan.wrapped_fn, *plan.args_spec).shape, (16,)
+    )
+
+  def test_pinned_host_sharding_is_skipped(self):
+    host_sharding = _mesh_sharding("b", None, memory_kind="pinned_host")
+    dev_sharding = _mesh_sharding("b", None)
+    shardings = {"dev": dev_sharding, "host": host_sharding}
+    plan = _build_plan(
+        jax.jit(
+            lambda params, inp: {"dev": inp["dev"] + 1.0, "host": inp["host"]},
+            in_shardings=({}, shardings),
+            out_shardings=shardings,
+        ),
+        (
+            {},
+            {
+                "dev": jax.ShapeDtypeStruct(
+                    (2, 4), jnp.float32, sharding=dev_sharding
+                ),
+                "host": jax.ShapeDtypeStruct(
+                    (2, 4), jnp.float32, sharding=host_sharding
+                ),
+            },
+        ),
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1]["dev"].shape, (8,))
+    self.assertEqual(plan.args_spec[1]["host"].shape, (2, 4))
+    out_eval = jax.eval_shape(plan.wrapped_fn, *plan.args_spec)
+    self.assertEqual(out_eval["dev"].shape, (8,))
+    self.assertEqual(out_eval["host"].shape, (2, 4))
+
+  def test_input_aliasing_allows_input_r1(self):
+    donating_fn = jax.jit(
+        lambda params, x, donated: x * params["w"],
+        donate_argnums=2,
+        keep_unused=True,
+    )
+    plan = _build_plan(
+        donating_fn,
+        (
+            {"w": jax.ShapeDtypeStruct((4,), jnp.float32)},
+            jax.ShapeDtypeStruct((2, 4), jnp.float32),
+            (jax.ShapeDtypeStruct((2, 4), jnp.float32),),
+        ),
+        num_input_aliased_output=1,
+        enable_input_r1=True,
+        enable_output_r1=False,
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1].shape, (8,))
+    self.assertEqual(plan.args_spec[2][0].shape, (2, 4))
+    wrapped_params = getattr(
+        plan.wrapped_fn.trace(*plan.args_spec), "_params"
+    )
+    self.assertEqual(wrapped_params["donated_invars"], (False, False, True))
+    self.assertTrue(wrapped_params["keep_unused"])
+    self.assertIn(
+        "tf.aliasing_output = 0 : i32",
+        plan.wrapped_fn.lower(*plan.args_spec).as_text(),
+    )
+
+  def test_input_aliasing_rejects_output_r1(self):
+    donating_fn = jax.jit(
+        lambda params, x, donated: x, donate_argnums=2, keep_unused=True
+    )
+    with self.assertRaisesRegex(
+        ValueError, "Output R1 optimization is incompatible"
+    ):
+      _build_plan(
+          donating_fn,
+          (
+              {},
+              jax.ShapeDtypeStruct((2, 4), jnp.float32),
+              (jax.ShapeDtypeStruct((2, 4), jnp.float32),),
+          ),
+          num_input_aliased_output=1,
+          enable_input_r1=False,
+          enable_output_r1=True,
+      )
+
+  def test_general_donate_argnums_skips_donated_input_and_output_r1(self):
+    donating_fn = jax.jit(
+        lambda params, x, state: (x + 1.0, state + 1.0),
+        donate_argnums=2,
+    )
+    plan = _build_plan(
+        donating_fn,
+        (
+            {},
+            jax.ShapeDtypeStruct((2, 4), jnp.float32),
+            jax.ShapeDtypeStruct((2, 4), jnp.float32),
+        ),
+        enable_input_r1=True,
+        enable_output_r1=True,
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1].shape, (8,))
+    self.assertEqual(plan.args_spec[2].shape, (2, 4))
+    self.assertFalse(plan.has_output_optimization)
+    wrapped_params = getattr(
+        plan.wrapped_fn.trace(*plan.args_spec), "_params"
+    )
+    self.assertEqual(wrapped_params["donated_invars"], (False, True))
+
+  def test_varargs_negative_donate_argnums_does_not_donate(self):
+    plan = _build_plan(
+        jax.jit(lambda *args: args[1] + 1.0, donate_argnums=-1),
+        ({}, jax.ShapeDtypeStruct((2, 4), jnp.float32)),
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1].shape, (8,))
+    wrapped_params = getattr(
+        plan.wrapped_fn.trace(*plan.args_spec), "_params"
+    )
+    self.assertEqual(wrapped_params["donated_invars"], (False,))
+
+  def test_input_aliasing_with_named_sharding(self):
+    sharding = _mesh_sharding("b", None)
+    donating_fn = jax.jit(
+        lambda params, x, donated: x + 1.0,
+        in_shardings=({}, sharding, (sharding,)),
+        out_shardings=sharding,
+        donate_argnums=2,
+        keep_unused=True,
+    )
+    plan = _build_plan(
+        donating_fn,
+        (
+            {},
+            jax.ShapeDtypeStruct((2, 4), jnp.float32, sharding=sharding),
+            (jax.ShapeDtypeStruct((2, 4), jnp.float32, sharding=sharding),),
+        ),
+        num_input_aliased_output=1,
+        enable_input_r1=True,
+        enable_output_r1=False,
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1].shape, (8,))
+    self.assertEqual(
+        plan.args_spec[1].sharding.spec, jax_sharding.PartitionSpec("b")
+    )
+    self.assertEqual(plan.args_spec[2][0].shape, (2, 4))
+    wrapped_params = getattr(
+        plan.wrapped_fn.trace(*plan.args_spec), "_params"
+    )
+    self.assertEqual(wrapped_params["donated_invars"], (False, True))
+    self.assertIn(
+        "tf.aliasing_output = 0 : i32",
+        plan.wrapped_fn.lower(*plan.args_spec).as_text(),
+    )
+    self.assertTrue(wrapped_params["keep_unused"])
 
 
 if __name__ == "__main__":

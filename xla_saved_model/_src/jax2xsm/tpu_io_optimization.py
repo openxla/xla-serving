@@ -53,28 +53,68 @@ def _has_symbolic_dim(avals: Sequence[jax.core.ShapedArray]) -> bool:
   )
 
 
-def _has_multi_device_sharding(candidates: Sequence[Any]) -> bool:
-  """Returns True if any candidate sharding spans multiple devices."""
-  return any(
-      isinstance(s, jax.sharding.Sharding) and s.num_devices > 1
-      for s in candidates
-  )
+def _resolve_named_sharding(
+    candidate: jax.sharding.Sharding,
+) -> tuple[jax.sharding.NamedSharding | None, bool]:
+  """Validates `candidate` and returns `(NamedSharding | None, supported)`."""
+  is_pinned_host = candidate.memory_kind == "pinned_host"
+  if isinstance(candidate, jax.sharding.NamedSharding):
+    if candidate.mesh.empty:
+      return None, not is_pinned_host
+    if jax.sharding.PartitionSpec.UNCONSTRAINED in candidate.spec.partitions:
+      return None, False
+    return candidate, True
+  return None, not (is_pinned_host or candidate.num_devices > 1)
 
 
-def _has_host_memory_io(
-    candidates: Sequence[Any], avals: Sequence[jax.core.ShapedArray]
+def _resolve_shardings(
+    *sources: Sequence[object],
+) -> list[jax.sharding.NamedSharding | None] | None:
+  """Resolves per-leaf `NamedSharding`s across priority-ordered `sources`."""
+  resolved: list[jax.sharding.NamedSharding | None] = []
+  for candidates in zip(*sources):
+    candidate = next(
+        (c for c in candidates if isinstance(c, jax.sharding.Sharding)),
+        None,
+    )
+    if candidate is None:
+      sharding = None
+    else:
+      sharding, supported = _resolve_named_sharding(candidate)
+      if not supported:
+        return None
+    resolved.append(sharding)
+  return resolved
+
+
+def _can_optimize_sharding(
+    sharding: jax.sharding.NamedSharding | None,
 ) -> bool:
-  """Returns True if any candidate sharding or aval uses host memory."""
-  return any(
-      s is jax.memory.Space.Host
-      or (
-          isinstance(s, jax.sharding.Sharding)
-          and s.memory_kind == "pinned_host"
-      )
-      for s in candidates
-  ) or any(
-      getattr(aval, "memory_space", None) == jax.memory.Space.Host
-      for aval in avals
+  """Returns True if `sharding` is on device and sharded at most on dim 0."""
+  if sharding is None:
+    return True
+  if sharding.memory_kind == "pinned_host" or any(
+      axis_type != jax.sharding.AxisType.Auto
+      for axis_type in sharding.mesh.axis_types
+  ):
+    return False
+  for entry in sharding.spec.partitions[1:]:
+    axes = entry if isinstance(entry, tuple) else (entry,)
+    if any(
+        axis is not None and sharding.mesh.shape[axis] > 1 for axis in axes
+    ):
+      return False
+  return True
+
+
+def _collapse_batch_sharding(
+    sharding: jax.sharding.NamedSharding | None,
+) -> jax.sharding.NamedSharding | None:
+  """Collapses `sharding` to a 1-D PartitionSpec preserving dim-0 sharding."""
+  if sharding is None:
+    return None
+  return sharding.update(
+      spec=jax.sharding.PartitionSpec(*sharding.spec.partitions[:1])
   )
 
 
@@ -188,9 +228,30 @@ def _compute_kept_vars(
   )
 
 
+def _make_jit_kwargs(
+    in_tree: jax.tree_util.PyTreeDef,
+    out_tree: jax.tree_util.PyTreeDef,
+    in_shardings: Sequence[jax.sharding.NamedSharding | None],
+    out_shardings: Sequence[jax.sharding.NamedSharding | None],
+    *,
+    donate_argnums: Sequence[int],
+    keep_unused: bool,
+) -> dict[str, Any]:
+  """Builds `jax.jit` keyword arguments preserving shardings and donation."""
+  jit_kwargs: dict[str, Any] = {"keep_unused": keep_unused}
+  if any(sharding is not None for sharding in in_shardings):
+    jit_kwargs["in_shardings"], _ = jax.tree.unflatten(in_tree, in_shardings)
+  if any(sharding is not None for sharding in out_shardings):
+    jit_kwargs["out_shardings"] = jax.tree.unflatten(out_tree, out_shardings)
+  if donate_argnums:
+    jit_kwargs["donate_argnums"] = tuple(donate_argnums)
+  return jit_kwargs
+
+
 def _plan_input_leaf(
     spec: Any,
     aval: jax.core.ShapedArray,
+    sharding: jax.sharding.NamedSharding | None,
     *,
     enable_input_r1: bool,
 ) -> tuple[tuple[int, ...] | None, Any]:
@@ -199,12 +260,15 @@ def _plan_input_leaf(
       not enable_input_r1
       or len(aval.shape) < 2
       or not _is_byte_addressable_dtype(aval.dtype)
+      or getattr(aval, "memory_space", None) == jax.memory.Space.Host
+      or not _can_optimize_sharding(sharding)
   ):
     return None, spec
   orig_shape = tuple(int(dim) for dim in aval.shape)
   new_spec = jax.ShapeDtypeStruct(
       (math.prod(orig_shape),),
       spec.dtype,
+      sharding=_collapse_batch_sharding(sharding),
       weak_type=getattr(spec, "weak_type", False),
   )
   return orig_shape, new_spec
@@ -213,6 +277,7 @@ def _plan_input_leaf(
 def _plan_all_inputs(
     flat_specs: Sequence[Any],
     in_avals: Sequence[jax.core.ShapedArray],
+    in_shardings: Sequence[jax.sharding.NamedSharding | None],
     *,
     num_weight_leaves: int,
     eligible_indices: frozenset[int],
@@ -221,10 +286,15 @@ def _plan_all_inputs(
   """Plans input R1 flattening across all flat input leaves."""
   restored_shapes: list[tuple[int, ...] | None] = []
   updated_specs: list[Any] = []
-  for i, (spec, aval) in enumerate(zip(flat_specs, in_avals)):
+  for i, (spec, aval, sharding) in enumerate(
+      zip(flat_specs, in_avals, in_shardings)
+  ):
     if i >= num_weight_leaves and i in eligible_indices:
       shape, spec = _plan_input_leaf(
-          spec, aval, enable_input_r1=enable_input_r1
+          spec,
+          aval,
+          sharding,
+          enable_input_r1=enable_input_r1,
       )
     else:
       shape = None
@@ -235,6 +305,7 @@ def _plan_all_inputs(
 
 def _plan_all_outputs(
     out_avals: Sequence[jax.core.ShapedArray],
+    out_shardings: Sequence[jax.sharding.NamedSharding | None],
     *,
     enable_output_r1: bool,
 ) -> list[bool]:
@@ -243,7 +314,10 @@ def _plan_all_outputs(
       enable_output_r1
       and _is_byte_addressable_dtype(aval.dtype)
       and len(aval.shape) >= 2
-      for aval in out_avals
+      and getattr(aval, "memory_space", None) != jax.memory.Space.Host
+      and _can_optimize_sharding(sharding)
+      and _can_optimize_sharding(getattr(aval, "sharding", None))
+      for aval, sharding in zip(out_avals, out_shardings)
   ]
 
 
@@ -285,6 +359,7 @@ def build_tpu_io_optimization_plan(
     *,
     num_weight_leaves: int = 0,
     model_inputs_layout: Sequence[jax_layout.Layout | None] | None = None,
+    num_input_aliased_output: int = 0,
     enable_input_r1_optimization: bool = False,
     enable_output_r1_optimization: bool = False,
 ) -> TpuIoOptimizationPlan | None:
@@ -296,14 +371,24 @@ def build_tpu_io_optimization_plan(
     kwargs_spec: Keyword input specs used to trace `fun_jax`.
     num_weight_leaves: Leading flat weight leaf count (never optimized).
     model_inputs_layout: Optional explicit layouts; skips optimization if set.
+    num_input_aliased_output: Trailing donated output argument count.
     enable_input_r1_optimization: Whether to flatten rank >= 2 user inputs.
     enable_output_r1_optimization: Whether to flatten rank >= 2 outputs.
 
   Returns:
     A `TpuIoOptimizationPlan` if at least one leaf is optimized, else `None`.
+
+  Raises:
+    ValueError: If `enable_output_r1_optimization` is enabled alongside output
+      buffer donation (`num_input_aliased_output > 0`).
   """
   if not (enable_input_r1_optimization or enable_output_r1_optimization):
     return None
+  if enable_output_r1_optimization and num_input_aliased_output > 0:
+    raise ValueError(
+        "Output R1 optimization is incompatible with output donation"
+        " (use_input_aliasing=True)."
+    )
   if not _is_pre_trace_eligible(fun_jax, model_inputs_layout):
     return None
   flat_specs, in_tree = jax.tree.flatten((tuple(args_spec), kwargs_spec))
@@ -314,21 +399,32 @@ def build_tpu_io_optimization_plan(
   in_avals: list[jax.core.ShapedArray] = jax.tree.leaves(traced.in_avals)
   out_avals: list[jax.core.ShapedArray] = jax.tree.leaves(traced.out_avals)
   traced_params: dict[str, Any] = getattr(traced, "_params")
-  shardings = (
-      *(getattr(spec, "sharding", None) for spec in flat_specs),
-      *traced_params["in_shardings"],
-      *traced_params["out_shardings"],
-  )
   num_consts = len(traced.jaxpr.in_avals) - len(in_avals)
   # Public `Traced.donate_argnums` misaligns indices when the trace has
-  # closed-over consts, and `Traced.out_info` turns `Layout.AUTO` into `None`,
-  # so read private `donated_invars` and `out_layouts` from `_params`.
+  # closed-over consts, and `Traced.out_info` drops `Layout.AUTO` and
+  # synthesizes `AbstractMesh` shardings for omitted `Explicit`/`Manual`
+  # outputs, so read `donated_invars`, `out_shardings`, and `out_layouts`
+  # directly from `_params`.
   donated = traced_params["donated_invars"][num_consts:]
+  in_shardings = _resolve_shardings(
+      traced_params["in_shardings"][num_consts:],
+      [getattr(spec, "sharding", None) for spec in flat_specs],
+  )
+  out_shardings = _resolve_shardings(traced_params["out_shardings"])
+  num_pos_leaves = len(jax.tree.leaves(tuple(args_spec)))
   if (
       _has_symbolic_dim(in_avals)
-      or _has_multi_device_sharding(shardings)
-      or _has_host_memory_io(shardings, (*in_avals, *out_avals))
-      or any(donated)
+      or in_shardings is None
+      or out_shardings is None
+      or any(
+          s is None
+          and getattr(aval, "memory_space", None) == jax.memory.Space.Host
+          for s, aval in zip(
+              (*in_shardings, *out_shardings), (*in_avals, *out_avals)
+          )
+      )
+      or (kwargs_spec and any(s is not None for s in in_shardings))
+      or any(donated[num_pos_leaves:])
       or _has_custom_layout(
           flat_specs,
           traced_params["in_layouts"][num_consts:],
@@ -343,16 +439,19 @@ def build_tpu_io_optimization_plan(
       if keep_unused
       else _compute_kept_vars(traced, num_consts)
   )
+  donated_indices = {i for i, is_donated in enumerate(donated) if is_donated}
   restored_shapes, updated_specs = _plan_all_inputs(
       flat_specs,
       in_avals,
+      in_shardings,
       num_weight_leaves=num_weight_leaves,
-      eligible_indices=kept_vars,
+      eligible_indices=kept_vars - donated_indices,
       enable_input_r1=enable_input_r1_optimization,
   )
   out_flags = _plan_all_outputs(
       out_avals,
-      enable_output_r1=enable_output_r1_optimization,
+      out_shardings,
+      enable_output_r1=enable_output_r1_optimization and not any(donated),
   )
   has_in_opt = any(shape is not None for shape in restored_shapes)
   has_out_opt = any(out_flags)
@@ -362,8 +461,28 @@ def build_tpu_io_optimization_plan(
   wrapped_fn = _make_wrapped_fn(
       fun_jax, in_tree, traced.out_tree, restored_shapes, out_flags
   )
+  args_donated, _ = jax.tree.unflatten(in_tree, donated)
+  donate_argnums = tuple(
+      i for i, arg in enumerate(args_donated) if any(jax.tree.leaves(arg))
+  )
+  jit_kwargs = _make_jit_kwargs(
+      in_tree,
+      traced.out_tree,
+      [
+          spec.sharding if shape is not None else sharding
+          for shape, spec, sharding in zip(
+              restored_shapes, updated_specs, in_shardings
+          )
+      ],
+      [
+          _collapse_batch_sharding(sharding) if flatten else sharding
+          for flatten, sharding in zip(out_flags, out_shardings)
+      ],
+      donate_argnums=donate_argnums,
+      keep_unused=keep_unused,
+  )
   return TpuIoOptimizationPlan(
-      wrapped_fn=jax.jit(wrapped_fn, keep_unused=keep_unused),
+      wrapped_fn=jax.jit(wrapped_fn, **jit_kwargs),
       args_spec=opt_args,
       kwargs_spec=opt_kwargs,
       has_input_optimization=has_in_opt,
