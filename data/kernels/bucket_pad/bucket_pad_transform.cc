@@ -15,6 +15,7 @@
 #include "data/kernels/bucket_pad/bucket_pad_transform.h"  // from @xla_serving
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -25,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/call_once.h"  // from @abseil-cpp
 #include "absl/memory/memory.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/status_macros.h"
@@ -43,9 +45,39 @@
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
+#include "xla/tsl/lib/monitoring/counter.h"  // from @xla
+#include "xla/tsl/lib/monitoring/sampler.h"  // from @xla
 
 namespace xla_serving::data::composite::transforms {
 namespace {
+
+// Metrics are recorded only when BucketPadTransform is configured with a
+// non-empty `metric_name`.
+auto* pre_pad_dim_sampler = tsl::monitoring::Sampler<1>::New(
+    {"/xla_serving/data/bucket_pad/pre_pad_dim",
+     "Distribution of input dimension sizes along the padded axis before "
+     "bucket padding.",
+     "metric_name"},
+    tsl::monitoring::Buckets::Exponential(/*scale=*/1.0,
+                                          /*growth_factor=*/2.0,
+                                          /*bucket_boundary_count=*/24));
+
+auto* selected_bucket_counter = tsl::monitoring::Counter<2>::New(
+    "/xla_serving/data/bucket_pad/selected_bucket_count",
+    "Number of times each target bucket dimension was selected by "
+    "BucketPadTransform.",
+    "metric_name", "bucket_size");
+
+auto* padding_overhead_elements_counter = tsl::monitoring::Counter<2>::New(
+    "/xla_serving/data/bucket_pad/padding_overhead_elements",
+    "Total number of padded elements added by BucketPadTransform.",
+    "metric_name", "bucket_size");
+
+auto* overflow_error_counter = tsl::monitoring::Counter<1>::New(
+    "/xla_serving/data/bucket_pad/overflow_error_count",
+    "Number of requests rejected by BucketPadTransform because the input "
+    "dimension exceeded the largest configured bucket.",
+    "metric_name");
 
 template <typename T>
 absl::Status ExecuteTypedPad(const xla_serving::HostBuffer& input,
@@ -157,7 +189,7 @@ absl::Status ExecuteTypedPad(const xla_serving::HostBuffer& input,
 
 absl::StatusOr<std::unique_ptr<BucketPadTransform>> BucketPadTransform::Create(
     std::vector<int64_t> target_dimensions, int32_t axis,
-    utils::DefaultValue pad_value) {
+    utils::DefaultValue pad_value, std::string metric_name) {
   if (target_dimensions.empty()) {
     return absl::InvalidArgumentError(
         "BucketPadTransform requires at least one target dimension.");
@@ -170,24 +202,48 @@ absl::StatusOr<std::unique_ptr<BucketPadTransform>> BucketPadTransform::Create(
   }
   std::sort(target_dimensions.begin(), target_dimensions.end());
   return absl::WrapUnique(new BucketPadTransform(std::move(target_dimensions),
-                                                 axis, std::move(pad_value)));
+                                                 axis, std::move(pad_value),
+                                                 std::move(metric_name)));
 }
 
 absl::StatusOr<std::unique_ptr<BucketPadTransform>>
 BucketPadTransform::CreateFromProto(const BucketPadArgs& args) {
   std::vector<int64_t> target_dimensions(args.target_dimensions().begin(),
                                          args.target_dimensions().end());
-  return Create(std::move(target_dimensions), args.axis(), args.pad_value());
+  return Create(std::move(target_dimensions), args.axis(), args.pad_value(),
+                std::string(args.metric_name()));
 }
 
 BucketPadTransform::BucketPadTransform(std::vector<int64_t> target_dimensions,
                                        int32_t axis,
-                                       utils::DefaultValue pad_value)
+                                       utils::DefaultValue pad_value,
+                                       std::string metric_name)
     : target_dimensions_(std::move(target_dimensions)),
       axis_(axis),
       pad_value_(std::move(pad_value)),
+      metric_name_(std::move(metric_name)),
       input_types_({api::CreateTypeInfo<xla_serving::HostBuffer>()}),
       output_types_({api::CreateTypeInfo<xla_serving::HostBuffer>()}) {}
+
+const BucketPadTransform::MetricCells& BucketPadTransform::GetMetricCells()
+    const {
+  absl::call_once(metric_cells_once_, [this] {
+    metric_cells_.pre_pad_dim = pre_pad_dim_sampler->GetCell(metric_name_);
+    metric_cells_.overflow_error =
+        overflow_error_counter->GetCell(metric_name_);
+    metric_cells_.selected_bucket.reserve(target_dimensions_.size());
+    metric_cells_.padding_overhead.reserve(target_dimensions_.size());
+    for (int64_t dim : target_dimensions_) {
+      const std::string bucket_label = absl::StrCat(dim);
+      metric_cells_.selected_bucket.push_back(
+          selected_bucket_counter->GetCell(metric_name_, bucket_label));
+      metric_cells_.padding_overhead.push_back(
+          padding_overhead_elements_counter->GetCell(metric_name_,
+                                                     bucket_label));
+    }
+  });
+  return metric_cells_;
+}
 
 absl::StatusOr<xla_serving::HostBuffer> BucketPadTransform::operator()(
     const xla_serving::HostBuffer& input) const {
@@ -215,15 +271,26 @@ absl::StatusOr<xla_serving::HostBuffer> BucketPadTransform::operator()(
         "Axis ", axis_, " is out of bounds for tensor of rank ", rank));
   }
 
+  const MetricCells* metric_cells =
+      metric_name_.empty() ? nullptr : &GetMetricCells();
   int64_t in_dim = in_dims[norm_axis];
+  if (metric_cells != nullptr) {
+    metric_cells->pre_pad_dim->Add(static_cast<double>(in_dim));
+  }
+
   auto it = std::lower_bound(target_dimensions_.begin(),
                              target_dimensions_.end(), in_dim);
   if (it == target_dimensions_.end()) {
+    if (metric_cells != nullptr) {
+      metric_cells->overflow_error->IncrementBy(1);
+    }
     return absl::InvalidArgumentError(
         absl::StrCat("Input dimension ", in_dim, " along axis ", norm_axis,
                      " exceeds maximum target bucket dimension ",
                      target_dimensions_.back()));
   }
+  const size_t bucket_index =
+      static_cast<size_t>(it - target_dimensions_.begin());
   int64_t target_dim = *it;
 
   std::vector<int64_t> out_dims(in_dims.begin(), in_dims.end());
@@ -231,6 +298,7 @@ absl::StatusOr<xla_serving::HostBuffer> BucketPadTransform::operator()(
 
   ASSIGN_OR_RETURN(xla::ifrt::Shape out_shape,
                    kernel::ShapeUtils::MakeShape(out_dims));
+  const int64_t total_elements = out_shape.num_elements();
   ASSIGN_OR_RETURN(xla_serving::HostBuffer output,
                    xla_serving::HostBuffer::Create(input.dtype(), out_shape));
 
@@ -275,6 +343,13 @@ absl::StatusOr<xla_serving::HostBuffer> BucketPadTransform::operator()(
       return absl::UnimplementedError(
           absl::StrCat("BucketPadTransform does not support dtype kind: ",
                        static_cast<int>(input.dtype().kind())));
+  }
+
+  if (metric_cells != nullptr) {
+    metric_cells->selected_bucket[bucket_index]->IncrementBy(1);
+    const int64_t padded_elements =
+        total_elements - input.shape().num_elements();
+    metric_cells->padding_overhead[bucket_index]->IncrementBy(padded_elements);
   }
 
   return output;
@@ -357,14 +432,22 @@ BucketPadTransform::ToProto() const {
   }
   args.set_axis(axis_);
   *args.mutable_pad_value() = pad_value_;
+  if (!metric_name_.empty()) {
+    args.set_metric_name(metric_name_);
+  }
 
   config.mutable_detail()->PackFrom(args);
   return config;
 }
 
 std::string BucketPadTransform::DebugName() const {
-  return absl::StrFormat("BucketPadTransform(axis=%d, target_dims_count=%d)",
-                         axis_, target_dimensions_.size());
+  if (metric_name_.empty()) {
+    return absl::StrFormat("BucketPadTransform(axis=%d, target_dims_count=%d)",
+                           axis_, target_dimensions_.size());
+  }
+  return absl::StrFormat(
+      "BucketPadTransform(axis=%d, target_dims_count=%d, metric_name=%s)",
+      axis_, target_dimensions_.size(), metric_name_);
 }
 
 ND_REGISTER_TRANSFORM(BucketPadTransform, "BucketPadTransform")

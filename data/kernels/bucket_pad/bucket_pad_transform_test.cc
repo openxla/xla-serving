@@ -37,12 +37,16 @@
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
+#include "xla/tsl/lib/monitoring/cell_reader.h"  // from @xla
+#include "xla/tsl/lib/monitoring/test_utils.h"  // from @xla
 
 namespace xla_serving::data::composite::transforms {
 namespace {
 
 using ::absl_testing::StatusIs;
 using ::xla_serving::data::test_utils::PartialShapeOrDie;
+using ::tsl::monitoring::testing::CellReader;
+using ::tsl::monitoring::testing::Histogram;
 
 TEST(BucketPadTransformTest, Basic2DPadSuccess) {
   // Buckets: [4, 8, 16]. Input shape: [2, 3] -> Expect: [2, 4]
@@ -588,6 +592,155 @@ TEST(BucketPadTransformTest, InnerDimZeroSucceeds) {
   ASSERT_OK_AND_ASSIGN(auto out_both, (*transform)(empty_pad_and_inner));
   EXPECT_EQ(out_both.shape().dims(), (std::vector<int64_t>{2, 4, 0}));
   EXPECT_EQ(out_both.shape().num_elements(), 0);
+}
+
+TEST(BucketPadTransformTest, MetricNameSerializationRoundTrip) {
+  utils::DefaultValue pad_val;
+  pad_val.set_int_value(0);
+  ASSERT_OK_AND_ASSIGN(
+      auto orig,
+      BucketPadTransform::Create(/*target_dimensions=*/{8, 16, 32}, /*axis=*/1,
+                                 pad_val, /*metric_name=*/"candidate_items"));
+  EXPECT_EQ(orig->metric_name(), "candidate_items");
+
+  ASSERT_OK_AND_ASSIGN(auto proto_config, orig->ToProto());
+  BucketPadArgs unpacked;
+  ASSERT_TRUE(proto_config.detail().UnpackTo(&unpacked));
+  EXPECT_EQ(unpacked.metric_name(), "candidate_items");
+
+  ASSERT_OK_AND_ASSIGN(
+      auto deserialized_base,
+      TransformBase::FromProto(proto_config, /*resources=*/{}));
+  auto* deserialized =
+      dynamic_cast<BucketPadTransform*>(deserialized_base.get());
+  ASSERT_NE(deserialized, nullptr);
+  EXPECT_EQ(deserialized->metric_name(), "candidate_items");
+  EXPECT_EQ(deserialized->target_dimensions(),
+            (std::vector<int64_t>{8, 16, 32}));
+  EXPECT_EQ(deserialized->axis(), 1);
+  EXPECT_EQ(orig->DebugName(),
+            "BucketPadTransform(axis=1, target_dims_count=3, "
+            "metric_name=candidate_items)");
+
+  ASSERT_OK_AND_ASSIGN(auto unnamed, BucketPadTransform::Create(
+                                         /*target_dimensions=*/{8, 16, 32},
+                                         /*axis=*/1));
+  EXPECT_EQ(unnamed->DebugName(),
+            "BucketPadTransform(axis=1, target_dims_count=3)");
+}
+
+TEST(BucketPadTransformTest, MonitoringMetricsZeroDimAndPostSelectionFailure) {
+  CellReader<Histogram> pre_pad_reader(
+      "/xla_serving/data/bucket_pad/pre_pad_dim");
+  CellReader<int64_t> selected_bucket_reader(
+      "/xla_serving/data/bucket_pad/selected_bucket_count");
+  CellReader<int64_t> padding_overhead_reader(
+      "/xla_serving/data/bucket_pad/padding_overhead_elements");
+  CellReader<int64_t> overflow_reader(
+      "/xla_serving/data/bucket_pad/overflow_error_count");
+
+  constexpr char kMetric[] = "test_bucket_pad_edge_metrics";
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      BucketPadTransform::Create(/*target_dimensions=*/{4, 16}, /*axis=*/1,
+                                 /*pad_value=*/{}, /*metric_name=*/kMetric));
+
+  // Zero outer/inner dims succeed, increment selected_bucket_count, and add 0
+  // padding overhead elements.
+  xla_serving::HostBuffer zero_outer(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                             xla::ifrt::Shape({0, 2, 3}));
+  ASSERT_OK((*transform)(zero_outer).status());
+  xla_serving::HostBuffer zero_inner(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                             xla::ifrt::Shape({2, 3, 0}));
+  ASSERT_OK((*transform)(zero_inner).status());
+
+  // Post-selection failure (unsupported dtype) records pre_pad_dim without
+  // incrementing selected_bucket_count, padding_overhead_elements, or overflow.
+  xla_serving::HostBuffer unsupported_dtype(xla::ifrt::DType(xla::ifrt::DType::kF16),
+                                    xla::ifrt::Shape({1, 5, 2}));
+  EXPECT_THAT((*transform)(unsupported_dtype),
+              StatusIs(absl::StatusCode::kUnimplemented));
+
+  // Post-selection failure (ShapeUtils::MakeShape bound) similarly leaves
+  // bucket and overflow counters untouched.
+  ASSERT_OK_AND_ASSIGN(
+      xla_serving::HostBuffer oversized_zero_dim,
+      xla_serving::HostBuffer::Create(xla::ifrt::DType(xla::ifrt::DType::kF32),
+                              xla::ifrt::Shape({0, 1, int64_t{1} << 55})));
+  EXPECT_THAT((*transform)(oversized_zero_dim),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  Histogram pre_pad_hist = pre_pad_reader.Delta(kMetric);
+  EXPECT_DOUBLE_EQ(pre_pad_hist.num(), 4.0);
+  EXPECT_DOUBLE_EQ(pre_pad_hist.sum(), 11.0);  // 2 + 3 + 5 + 1
+  EXPECT_EQ(selected_bucket_reader.Delta(kMetric, "4"), 2);
+  EXPECT_EQ(selected_bucket_reader.Delta(kMetric, "16"), 0);
+  EXPECT_EQ(padding_overhead_reader.Delta(kMetric, "4"), 0);
+  EXPECT_EQ(padding_overhead_reader.Delta(kMetric, "16"), 0);
+  EXPECT_EQ(overflow_reader.Delta(kMetric), 0);
+}
+
+TEST(BucketPadTransformTest, MonitoringMetricsRecordedWhenMetricNameSet) {
+  CellReader<Histogram> pre_pad_reader(
+      "/xla_serving/data/bucket_pad/pre_pad_dim");
+  CellReader<int64_t> selected_bucket_reader(
+      "/xla_serving/data/bucket_pad/selected_bucket_count");
+  CellReader<int64_t> padding_overhead_reader(
+      "/xla_serving/data/bucket_pad/padding_overhead_elements");
+  CellReader<int64_t> overflow_reader(
+      "/xla_serving/data/bucket_pad/overflow_error_count");
+
+  constexpr char kMetric[] = "test_bucket_pad_metrics";
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      BucketPadTransform::Create(/*target_dimensions=*/{4, 8}, /*axis=*/1,
+                                 /*pad_value=*/{}, /*metric_name=*/kMetric));
+
+  // Call 1: [2, 3, 2] -> [2, 4, 2], pre_pad_dim=3, bucket=4,
+  // overhead=2*(4-3)*2=4.
+  xla_serving::HostBuffer in1(xla::ifrt::DType(xla::ifrt::DType::kS32),
+                      xla::ifrt::Shape({2, 3, 2}));
+  ASSERT_OK((*transform)(in1).status());
+
+  // Call 2: [2, 0, 2] -> [2, 4, 2], pre_pad_dim=0, bucket=4,
+  // overhead=2*(4-0)*2=16.
+  xla_serving::HostBuffer in2(xla::ifrt::DType(xla::ifrt::DType::kS32),
+                      xla::ifrt::Shape({2, 0, 2}));
+  ASSERT_OK((*transform)(in2).status());
+
+  // Call 3: [1, 6, 2] -> [1, 8, 2], pre_pad_dim=6, bucket=8,
+  // overhead=1*(8-6)*2=4.
+  xla_serving::HostBuffer in3(xla::ifrt::DType(xla::ifrt::DType::kS32),
+                      xla::ifrt::Shape({1, 6, 2}));
+  ASSERT_OK((*transform)(in3).status());
+
+  // Call 4: [1, 10, 2] -> overflow error! pre_pad_dim=10 recorded, overflow+=1.
+  xla_serving::HostBuffer in_overflow(xla::ifrt::DType(xla::ifrt::DType::kS32),
+                              xla::ifrt::Shape({1, 10, 2}));
+  EXPECT_THAT((*transform)(in_overflow),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  Histogram pre_pad_hist = pre_pad_reader.Delta(kMetric);
+  EXPECT_DOUBLE_EQ(pre_pad_hist.num(), 4.0);
+  EXPECT_DOUBLE_EQ(pre_pad_hist.sum(), 19.0);  // 3 + 0 + 6 + 10
+
+  EXPECT_EQ(selected_bucket_reader.Delta(kMetric, "4"), 2);
+  EXPECT_EQ(selected_bucket_reader.Delta(kMetric, "8"), 1);
+  EXPECT_EQ(padding_overhead_reader.Delta(kMetric, "4"), 20);  // 4 + 16
+  EXPECT_EQ(padding_overhead_reader.Delta(kMetric, "8"), 4);
+  EXPECT_EQ(overflow_reader.Delta(kMetric), 1);
+
+  // Empty metric_name must not record any metrics under "".
+  ASSERT_OK_AND_ASSIGN(
+      auto silent_transform,
+      BucketPadTransform::Create(/*target_dimensions=*/{4, 8}, /*axis=*/1));
+  ASSERT_OK((*silent_transform)(in1).status());
+  EXPECT_THAT((*silent_transform)(in_overflow),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_DOUBLE_EQ(pre_pad_reader.Delta("").num(), 0.0);
+  EXPECT_EQ(selected_bucket_reader.Delta("", "4"), 0);
+  EXPECT_EQ(padding_overhead_reader.Delta("", "4"), 0);
+  EXPECT_EQ(overflow_reader.Delta(""), 0);
 }
 
 TEST(BucketPadTransformTest, RejectsOversizedOutputShapeWithZeroDim) {
