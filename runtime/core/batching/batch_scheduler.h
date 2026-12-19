@@ -82,7 +82,13 @@ enum class QueueSelectionPolicy {
   // Selects the next queue in a round-robin manner.
   kRoundRobin,
   // Selects the queue whose next schedulable batch has the highest priority
-  // based on `(priority, earliest_task_start_time)` from `PeekBatchPriority()`.
+  // based on `PeekBatchPriority()` (criticality, latency priority, admission
+  // order, and earliest task start time).
+  //
+  // Only `PriorityAwareQueue` ranks a batch by the priority of its tasks.
+  // Batches of `FifoQueue` and legacy `Queue` are ranked as CRITICAL
+  // (SHEDDABLE_PLUS for the low priority batches of legacy `Queue`), with the
+  // default latency priority and no admission order, whatever their tasks.
   kPriorityRanked,
 };
 
@@ -144,6 +150,19 @@ class BatchTask {
   // kCritical.
   virtual tsl::criticality::Criticality criticality() const {
     return tsl::criticality::Criticality::kCritical;
+  }
+
+  // Returns the latency priority of the task among the tasks of the same
+  // criticality: tasks of latency priority 1 are processed before those of
+  // latency priority 0. Only 0 and 1 are supported: any other value is treated
+  // as 0. Defaults to 0.
+  virtual int32_t latency_priority() const { return 0; }
+
+  // Returns the admission order of the task among the tasks of the same
+  // criticality and latency priority: tasks with a lower value are processed
+  // first, and tasks without one last.
+  virtual std::optional<int64_t> admission_order() const {
+    return std::nullopt;
   }
 
   // Returns true if this task is a subtask produced by splitting a larger task.
