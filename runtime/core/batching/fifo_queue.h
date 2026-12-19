@@ -102,6 +102,15 @@ class FifoQueue : public QueueBase<TaskType> {
       std::vector<std::unique_ptr<TaskType>>* output_tasks)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(this->mu_);
 
+  // Trims `batch` down to `target_size` by splitting the boundary task when
+  // whole-task trimming fails. Appends the split remainder and any trailing
+  // tasks to `out_trimmed_tasks` in FIFO order. If splitting fails, restores
+  // all removed tasks to `batch` so the caller falls back to PAD_UP.
+  void TrimBatchWithTaskSplit(
+      Batch<TaskType>& batch, int32_t target_size, uint64_t batch_start_time,
+      std::vector<std::unique_ptr<TaskType>>& out_trimmed_tasks)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(this->mu_);
+
   // Determines whether the open batch residing at the back of
   // 'batches_' is currently schedulable.
   bool IsOpenBatchSchedulable() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(this->mu_);
@@ -315,13 +324,24 @@ std::unique_ptr<Batch<TaskType>> FifoQueue<TaskType>::ScheduleBatchInternal() {
     if (!old_batch.empty()) {
       uint64_t old_batch_time = old_batch.EarliestTaskStartTime().value();
       std::vector<std::unique_ptr<TaskType>> trimmed_tasks;
-      MaybeBatchDown(
-          /* batch= */ old_batch,
-          /* allowed_batch_sizes= */ this->options_.allowed_batch_sizes,
-          /* disable_padding= */ this->options_.disable_padding,
-          /* batch_padding_policy= */ this->options_.batch_padding_policy,
-          /* model_batch_stats= */ this->options_.model_batch_stats,
-          /* out_trimmed_tasks= */ trimmed_tasks);
+      const int32_t target_batch_size = ApplyBatchPaddingPolicy(
+          old_batch.size(), this->options_.allowed_batch_sizes,
+          this->options_.disable_padding, this->options_.batch_padding_policy,
+          this->options_.model_batch_stats);
+      if (target_batch_size > 0 &&
+          static_cast<size_t>(target_batch_size) < old_batch.size()) {
+        old_batch.TryTrimToNewSize(target_batch_size, trimmed_tasks);
+        if (trimmed_tasks.empty() &&
+            this->options_.enable_large_batch_splitting &&
+            this->options_.split_input_task_func) {
+          TrimBatchWithTaskSplit(old_batch, target_batch_size, old_batch_time,
+                                 trimmed_tasks);
+        }
+      }
+      if (old_batch.empty()) {
+        schedulable_batch_ = false;
+        return nullptr;
+      }
 
       StartNewBatch();
 
@@ -392,6 +412,68 @@ absl::Status FifoQueue<TaskType>::SplitInputBatchIntoSubtasks(
   return this->options_.split_input_task_func(
       std::move(input_task), open_batch_remaining_slot,
       this->max_execution_batch_size(), std::move(output_tasks));
+}
+
+template <typename TaskType>
+void FifoQueue<TaskType>::TrimBatchWithTaskSplit(
+    Batch<TaskType>& batch, int32_t target_size, uint64_t batch_start_time,
+    std::vector<std::unique_ptr<TaskType>>& out_trimmed_tasks) {
+  DCHECK_GT(target_size, 0);
+  const size_t target_size_unsigned = static_cast<size_t>(target_size);
+
+  // Pop trailing tasks from the back until crossing `target_size`; the task
+  // that crosses `target_size` is the single boundary task to split.
+  std::vector<std::unique_ptr<TaskType>> trailing_tasks;
+  std::unique_ptr<TaskType> task_to_split;
+  while (batch.size() > target_size_unsigned) {
+    std::unique_ptr<TaskType> task = batch.RemoveTask();
+    if (task == nullptr) {
+      break;
+    }
+    if (batch.size() < target_size_unsigned) {
+      task_to_split = std::move(task);
+      break;
+    }
+    trailing_tasks.push_back(std::move(task));
+  }
+
+  if (task_to_split == nullptr) {
+    out_trimmed_tasks.reserve(trailing_tasks.size());
+    for (auto it = trailing_tasks.rbegin(); it != trailing_tasks.rend(); ++it) {
+      out_trimmed_tasks.push_back(std::move(*it));
+    }
+    return;
+  }
+
+  const int first_piece_size =
+      target_size - static_cast<int>(batch.size());
+  std::vector<std::unique_ptr<TaskType>> split_tasks;
+  absl::Status status = this->options_.split_input_task_func(
+      &task_to_split, first_piece_size, this->max_execution_batch_size(),
+      &split_tasks);
+  if (!status.ok() || split_tasks.empty()) {
+    // Restore original tasks in FIFO order so the caller falls back to PAD_UP.
+    LOG(ERROR) << "Failed to split task during batch trimming (status="
+               << status << ", split_tasks=" << split_tasks.size() << ").";
+    if (task_to_split != nullptr) {
+      batch.AddTask(std::move(task_to_split), batch_start_time);
+    }
+    for (auto it = trailing_tasks.rbegin(); it != trailing_tasks.rend(); ++it) {
+      batch.AddTask(std::move(*it), batch_start_time);
+    }
+    return;
+  }
+
+  // Keep the prefix in `batch`; carry the split remainder and reversed trailing
+  // tasks into the next open batch in FIFO order.
+  batch.AddTask(std::move(split_tasks[0]), batch_start_time);
+  out_trimmed_tasks.reserve(split_tasks.size() - 1 + trailing_tasks.size());
+  for (size_t i = 1; i < split_tasks.size(); ++i) {
+    out_trimmed_tasks.push_back(std::move(split_tasks[i]));
+  }
+  for (auto it = trailing_tasks.rbegin(); it != trailing_tasks.rend(); ++it) {
+    out_trimmed_tasks.push_back(std::move(*it));
+  }
 }
 
 template <typename TaskType>
