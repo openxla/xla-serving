@@ -51,8 +51,10 @@
 #include "stablehlo/transforms/StablehloRefineShapes.h"  // from @stablehlo
 #include "xla/hlo/ir/hlo_sharding.h"  // from @xla
 #include "xla/hlo/parser/hlo_parser.h"  // from @xla
+#include "xla/layout.h"  // from @xla
 #include "xla/mlir/utils/error_util.h"  // from @xla
 #include "xla/mlir/utils/type_util.h"  // from @xla
+#include "xla/pjrt/layout_mode.h"  // from @xla
 #include "xla/pjrt/proto/compile_options.pb.h"  // from @xla
 #include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
@@ -69,6 +71,7 @@ namespace {
 
 constexpr absl::string_view kPolymorphicShapeAttrName =
     "jax.uses_shape_polymorphism";
+constexpr absl::string_view kLayoutModeAttrName = "mhlo.layout_mode";
 
 // Gets sharding from an MLIR string attribute.
 absl::StatusOr<xla::OpSharding> GetSharding(
@@ -336,6 +339,54 @@ absl::Status SetPlatformIndex(mlir::ModuleOp module,
   platform_index_arg.replaceAllUsesWith(platform_index_op);
 
   CHECK(succeeded(main.eraseArgument(0)));
+  return absl::OkStatus();
+}
+
+absl::Status StripDeviceLayoutModesForCpu(mlir::ModuleOp module) {
+  mlir::func::FuncOp main = module.lookupSymbol<mlir::func::FuncOp>("main");
+  if (!main) {
+    return absl::InvalidArgumentError("No main function found in the module");
+  }
+  mlir::Builder builder(module.getContext());
+  // Returns the stripped `mhlo.layout_mode`, or nullopt if `attr` has no
+  // explicit layout or no device-specific attributes.
+  auto strip =
+      [](mlir::StringAttr attr) -> absl::StatusOr<std::optional<std::string>> {
+    if (!attr) {
+      return std::nullopt;
+    }
+    TF_ASSIGN_OR_RETURN(xla::LayoutMode layout_mode,
+                        xla::LayoutMode::FromString(attr.getValue().str()));
+    if (layout_mode.mode != xla::LayoutMode::Mode::kUserSpecified ||
+        !layout_mode.user_layout.has_value()) {
+      return std::nullopt;
+    }
+    const xla::Layout& layout = *layout_mode.user_layout;
+    xla::Layout cpu_layout(layout.minor_to_major());
+    cpu_layout.set_element_size_in_bits(layout.element_size_in_bits());
+    if (cpu_layout == layout) {
+      return std::nullopt;
+    }
+    return xla::LayoutMode(cpu_layout).ToString();
+  };
+  for (int i = 0; i < main.getNumArguments(); ++i) {
+    TF_ASSIGN_OR_RETURN(
+        std::optional<std::string> cpu_layout_mode,
+        strip(main.getArgAttrOfType<mlir::StringAttr>(i, kLayoutModeAttrName)));
+    if (cpu_layout_mode.has_value()) {
+      main.setArgAttr(i, kLayoutModeAttrName,
+                      builder.getStringAttr(*cpu_layout_mode));
+    }
+  }
+  for (int i = 0; i < main.getNumResults(); ++i) {
+    TF_ASSIGN_OR_RETURN(std::optional<std::string> cpu_layout_mode,
+                        strip(main.getResultAttrOfType<mlir::StringAttr>(
+                            i, kLayoutModeAttrName)));
+    if (cpu_layout_mode.has_value()) {
+      main.setResultAttr(i, kLayoutModeAttrName,
+                         builder.getStringAttr(*cpu_layout_mode));
+    }
+  }
   return absl::OkStatus();
 }
 
