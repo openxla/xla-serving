@@ -23,10 +23,12 @@
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "runtime/core/flat_signature.h"  // from @xla_serving
+#include "runtime/interpreter/context.h"  // from @xla_serving
 #include "runtime/kernel/kernel.h"  // from @xla_serving
 #include "runtime/kernel/kernel_builder_context.h"  // from @xla_serving
 #include "runtime/kernel/kernel_io_data_type.h"  // from @xla_serving
 #include "runtime/tensorflow/tf_saved_model_runner.h"  // from @xla_serving
+#include "tensorflow/core/tfrt/saved_model/saved_model.h"  // from @org_tensorflow
 
 namespace xla_serving {
 
@@ -53,6 +55,10 @@ class TfSavedModelFunctionRunnerOp : public CancellableKernel {
   int GetNumOutputs() const override {
     return tf_saved_model_runner_->GetNumOutputs(function_name_);
   }
+
+  // Builds TFRT `SavedModel::RunOptions` from `run_context`.
+  static tensorflow::tfrt_stub::SavedModel::RunOptions MakeTfRunOptions(
+      const RunContext& run_context);
 
  private:
   explicit TfSavedModelFunctionRunnerOp(
