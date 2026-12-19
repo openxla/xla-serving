@@ -55,7 +55,7 @@ namespace xla_serving {
 
 void XlaServingBatchResource::ProcessFuncBatchImpl(
     const BatchResourceBase::BatchTask& propagated_task,
-    std::vector<int32_t> batch_request_ids, absl::Span<const HostBuffer> inputs,
+    RunContext propagated_run_context, absl::Span<const HostBuffer> inputs,
     std::vector<HostBuffer>* combined_outputs,
     std::function<void(const absl::Status&)> done) const {
   Kernel::ExecuteContext context;
@@ -89,13 +89,8 @@ void XlaServingBatchResource::ProcessFuncBatchImpl(
   // error because of the above error status.
   if (batched_graph_.empty()) return;
 
-  RunContext run_context = propagated_task.context->run_context;
-  if (!batch_request_ids.empty()) {
-    run_context.request_ids = std::move(batch_request_ids);
-  }
-
   outputs = ExecuteLinearGraph(
-      run_context, context.inputs, batched_graph_,
+      std::move(propagated_run_context), context.inputs, batched_graph_,
       context.metadata.model_name, context.metadata.model_version);
   if (!outputs.ok()) {
     return;

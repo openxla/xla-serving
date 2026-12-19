@@ -49,6 +49,7 @@
 #include "runtime/core/batching/batch_scheduler_utils.h"  // from @xla_serving
 #include "runtime/core/batching/batch_stats.h"  // from @xla_serving
 #include "runtime/core/batching/input_split_metadata.h"  // from @xla_serving
+#include "runtime/core/batching/queue_base.h"  // from @xla_serving
 #include "runtime/core/batching/queue_options.h"  // from @xla_serving
 #include "runtime/core/batching/threadsafe_status.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
@@ -245,6 +246,40 @@ int GetTotalTaskSize(
   return tasks_size;
 }
 
+// Returns the task of `batch` and `unbatched_tasks` that a priority-aware queue
+// would process first, ignoring start times: the one of the highest
+// criticality, then of the highest latency priority, then of the lowest
+// admission order. `batch` must not be empty, and the unique_ptrs in
+// `unbatched_tasks` must not be null.
+const BatchResourceBase::BatchTask& GetHighestPriorityTask(
+    const BatchResourceBase::BatchT& batch,
+    absl::Span<const std::unique_ptr<BatchResourceBase::BatchTask>>
+        unbatched_tasks) {
+  // The keys all get the same start time, so that it does not rank the tasks.
+  constexpr uint64_t kStartTimeMicros = 0;
+  const BatchResourceBase::BatchTask* highest_priority_task = &batch.task(0);
+  internal::TaskPriorityKey highest_priority_key =
+      internal::TaskPriorityKey::FromTask(*highest_priority_task,
+                                          kStartTimeMicros);
+  for (int i = 1; i < batch.num_tasks(); ++i) {
+    const internal::TaskPriorityKey key =
+        internal::TaskPriorityKey::FromTask(batch.task(i), kStartTimeMicros);
+    if (key < highest_priority_key) {
+      highest_priority_task = &batch.task(i);
+      highest_priority_key = key;
+    }
+  }
+  for (const auto& task : unbatched_tasks) {
+    const internal::TaskPriorityKey key =
+        internal::TaskPriorityKey::FromTask(*task, kStartTimeMicros);
+    if (key < highest_priority_key) {
+      highest_priority_task = task.get();
+      highest_priority_key = key;
+    }
+  }
+  return *highest_priority_task;
+}
+
 enum InputType { kDense, kRaggedFlatValues, kRaggedRowSplits };
 
 struct InputClassification {
@@ -286,6 +321,8 @@ BatchResourceBase::BatchTask::CreateSplitTask(
   task->request_cost = this->request_cost;
   task->forced_warmup_batch_size = this->forced_warmup_batch_size;
   task->criticality_val = this->criticality_val;
+  task->latency_priority_val = this->latency_priority_val;
+  task->admission_order_val = this->admission_order_val;
 
   return task;
 }
@@ -347,6 +384,9 @@ absl::Status BatchResourceBase::RegisterInput(
   batch_components->guid = guid;
   batch_components->propagated_context =
       tsl::Context(tsl::ContextKind::kThread);
+  batch_components->latency_priority_val =
+      context->run_context.latency_priority;
+  batch_components->admission_order_val = context->run_context.admission_order;
 
   TF_ASSIGN_OR_RETURN(absl::Span<const Value> inputs_for_batch,
                       GetInputsToBatch(context));
@@ -1025,6 +1065,25 @@ void BatchResourceBase::ProcessFuncBatch(
     batch_request_ids.resize(padded_batch_size, -1);
   }
 
+  // Build the batch-level `RunContext` from that of `propagated_task`, which
+  // carries the latest deadline, with the request ids of the whole batch.
+  RunContext propagated_run_context = propagated_task.context->run_context;
+  if (!batch_request_ids.empty()) {
+    propagated_run_context.request_ids = std::move(batch_request_ids);
+  }
+  // A downstream batching op orders the whole batch by one latency priority
+  // and admission order. Forward those of the highest-priority task, as they
+  // were set on the request, so that a lower-priority task with a later
+  // deadline does not demote the batch. This does not change the thread
+  // context installed above, which is still that of the last task of the
+  // batch.
+  const BatchTask& highest_priority_task =
+      GetHighestPriorityTask(*batch, unbatched_tasks);
+  propagated_run_context.latency_priority =
+      highest_priority_task.latency_priority();
+  propagated_run_context.admission_order =
+      highest_priority_task.admission_order();
+
   std::vector<HostBuffer> concatenated_buffers;
   status = ConcatInputBuffers(*batch, unbatched_tasks, padded_batch_size,
                               padding_amount, propagated_context,
@@ -1048,7 +1107,7 @@ void BatchResourceBase::ProcessFuncBatch(
   // library runtime will handle it now.
   std::move(finally).Cancel();
 
-  ProcessFuncBatchImpl(propagated_task, std::move(batch_request_ids), args,
+  ProcessFuncBatchImpl(propagated_task, std::move(propagated_run_context), args,
                        &combined_outputs, [&](const absl::Status& run_status) {
                          absl::Status final_status;
                          absl::Cleanup run_finally = ([&]() {

@@ -15,9 +15,7 @@
 #include "runtime/tensorflow/kernel/tf_saved_model_function_runner_op.h"  // from @xla_serving
 
 #include <algorithm>
-#include <chrono>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,6 +34,7 @@
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "runtime/core/value_utils.h"  // from @xla_serving
+#include "runtime/interpreter/context.h"  // from @xla_serving
 #include "runtime/kernel/kernel.h"  // from @xla_serving
 #include "runtime/kernel/kernel_builder_context.h"  // from @xla_serving
 #include "runtime/tensorflow/kernel/kernel_builder_constants.h"  // from @xla_serving
@@ -44,6 +43,7 @@
 #include "xla/tsl/platform/errors.h"  // from @xla
 #include "xla/tsl/platform/statusor.h"  // from @xla
 #include "tensorflow/core/framework/tensor.h"  // from @org_tensorflow
+#include "tensorflow/core/tfrt/saved_model/saved_model.h"  // from @org_tensorflow
 #include "tsl/profiler/lib/traceme.h"  // from @tsl
 #include "tsl/profiler/lib/traceme_encode.h"  // from @tsl
 
@@ -202,6 +202,16 @@ std::string TfSavedModelFunctionRunnerOp::Name() const {
   return "TfSavedModelFunctionRunnerOp";
 }
 
+tensorflow::tfrt_stub::SavedModel::RunOptions
+TfSavedModelFunctionRunnerOp::MakeTfRunOptions(const RunContext& run_context) {
+  tensorflow::tfrt_stub::SavedModel::RunOptions tf_run_options;
+  if (run_context.cancellation_context.deadline != absl::InfiniteFuture()) {
+    tf_run_options.deadline =
+        absl::ToChronoTime(run_context.cancellation_context.deadline);
+  }
+  return tf_run_options;
+}
+
 absl::Status TfSavedModelFunctionRunnerOp::RunInternal(
     ExecuteContext& context) {
   tsl::profiler::TraceMe trace_me([&]() {
@@ -255,16 +265,10 @@ absl::Status TfSavedModelFunctionRunnerOp::RunInternal(
     }
   }
 
-  std::optional<std::chrono::system_clock::time_point> deadline;
-  if (context.run_context.cancellation_context.deadline !=
-      absl::InfiniteFuture()) {
-    deadline =
-        absl::ToChronoTime(context.run_context.cancellation_context.deadline);
-  }
   TF_ASSIGN_OR_RETURN(
       std::vector<tensorflow::Tensor> outputs,
       tf_saved_model_runner_->Execute(
-          {.deadline = deadline}, function_name_, named_inputs,
+          MakeTfRunOptions(context.run_context), function_name_, named_inputs,
           sorted_output_names_, output_original_indices_));
 
   std::vector<Value> output_values;
