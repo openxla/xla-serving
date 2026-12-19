@@ -17,8 +17,10 @@
 #include <algorithm>
 #include <climits>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <tuple>
@@ -52,6 +54,7 @@ namespace xla_serving {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::UnorderedElementsAreArray;
 
@@ -61,11 +64,14 @@ class FakeTask : public BatchTask {
                     tsl::criticality::Criticality criticality =
                         tsl::criticality::Criticality::kCritical,
                     std::shared_ptr<absl::Status> status = nullptr,
-                    bool is_subtask = false)
+                    bool is_subtask = false, int32_t latency_priority = 0,
+                    std::optional<int64_t> admission_order = std::nullopt)
       : size_(size),
         criticality_(criticality),
         status_(std::move(status)),
-        is_subtask_(is_subtask) {}
+        is_subtask_(is_subtask),
+        latency_priority_(latency_priority),
+        admission_order_(admission_order) {}
 
   ~FakeTask() override = default;
 
@@ -73,6 +79,12 @@ class FakeTask : public BatchTask {
 
   tsl::criticality::Criticality criticality() const override {
     return criticality_;
+  }
+
+  int32_t latency_priority() const override { return latency_priority_; }
+
+  std::optional<int64_t> admission_order() const override {
+    return admission_order_;
   }
 
   bool is_subtask() const override { return is_subtask_; }
@@ -91,6 +103,8 @@ class FakeTask : public BatchTask {
   const tsl::criticality::Criticality criticality_;
   std::shared_ptr<absl::Status> status_;
   const bool is_subtask_;
+  const int32_t latency_priority_;
+  const std::optional<int64_t> admission_order_;
 
   FakeTask(const FakeTask&) = delete;
   void operator=(const FakeTask&) = delete;
@@ -255,7 +269,9 @@ class SharedBatchSchedulerTestBase {
             for (int i = 0; i < num_batches; i++) {
               (*output_tasks)[i] = std::make_unique<FakeTask>(
                   task_sizes[i], owned_input_task->criticality(),
-                  owned_input_task->status(), /*is_subtask=*/true);
+                  owned_input_task->status(), /*is_subtask=*/true,
+                  owned_input_task->latency_priority(),
+                  owned_input_task->admission_order());
             }
 
             return absl::OkStatus();
@@ -2992,6 +3008,193 @@ TEST_F(SharedBatchSchedulerPriorityAwareQueueTest,
   }
 
   stop_teardown.Notify();
+}
+
+TEST_F(SharedBatchSchedulerPriorityAwareQueueTest,
+       PriorityAwareQueueRankQueuesByLatencyPriorityAndAdmissionOrder) {
+  using ::tsl::criticality::Criticality;
+  test_util::FakeClockEnv env(Env::Default());
+  absl::Notification start_teardown, stop_teardown;
+  std::unique_ptr<tsl::Thread> teardown_thread =
+      CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+
+  {
+    std::vector<size_t> processed_task_sizes;
+    absl::Notification all_processed;
+    auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+      processed_task_sizes.push_back(batch->task(0).size());
+      if (processed_task_sizes.size() == 3) {
+        all_processed.Notify();
+      }
+    };
+
+    std::shared_ptr<Scheduler> scheduler = CreateSharedBatchScheduler(
+        /*num_batch_threads=*/1, &env, QueueSelectionPolicy::kPriorityRanked);
+
+    QueueOptions queue_options = CreateQueueOptions(
+        /*max_execution_batch_size=*/10, /*input_batch_size_limit=*/10,
+        /*batch_timeout_micros=*/1 * 1000 * 1000, /*max_enqueued_batches=*/2);
+    queue_options.priority_batching_policy =
+        PriorityBatchingPolicy::kPriorityAware;
+
+    std::vector<std::unique_ptr<Queue>> queues;
+    queues.reserve(3);
+    for (int i = 0; i < 3; ++i) {
+      queues.push_back(CreateQueue(scheduler, queue_options, callback));
+    }
+
+    // Each queue has one task of the same criticality, identified by its size.
+    // The tasks go from the lowest to the highest priority in queue creation
+    // order, which is the order the batch thread scans the queues in: if the
+    // clock advances in the middle of a scan, the queues left to scan still
+    // include the one of the highest priority.
+    auto task0 = std::make_unique<FakeTask>(
+        /*size=*/1, Criticality::kCritical, /*status=*/nullptr,
+        /*is_subtask=*/false, /*latency_priority=*/0, /*admission_order=*/2);
+    ASSERT_OK(queues[0]->Schedule(&task0));
+    auto task1 = std::make_unique<FakeTask>(
+        /*size=*/2, Criticality::kCritical, /*status=*/nullptr,
+        /*is_subtask=*/false, /*latency_priority=*/0, /*admission_order=*/1);
+    ASSERT_OK(queues[1]->Schedule(&task1));
+    auto task2 = std::make_unique<FakeTask>(
+        /*size=*/3, Criticality::kCritical, /*status=*/nullptr,
+        /*is_subtask=*/false, /*latency_priority=*/1, /*admission_order=*/3);
+    ASSERT_OK(queues[2]->Schedule(&task2));
+
+    env.AdvanceByMicroseconds(2 * 1000 * 1000);
+    all_processed.WaitForNotification();
+
+    // The queue of the higher latency priority task first, then the queue of
+    // the lower admission order task.
+    EXPECT_THAT(processed_task_sizes, ElementsAre(3, 2, 1));
+
+    start_teardown.Notify();
+  }
+
+  stop_teardown.Notify();
+}
+
+TEST_F(SharedBatchSchedulerPriorityAwareQueueTest,
+       PriorityAwareAndFifoQueuesRankByTaskPriorityKey) {
+  using ::tsl::criticality::Criticality;
+  test_util::FakeClockEnv env(Env::Default());
+  absl::Notification start_teardown, stop_teardown;
+  std::unique_ptr<tsl::Thread> teardown_thread =
+      CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+
+  {
+    std::vector<size_t> processed_task_sizes;
+    absl::Notification all_processed;
+    auto callback = [&](std::unique_ptr<Batch<FakeTask>> batch) {
+      processed_task_sizes.push_back(batch->task(0).size());
+      if (processed_task_sizes.size() == 4) {
+        all_processed.Notify();
+      }
+    };
+
+    std::shared_ptr<Scheduler> scheduler = CreateSharedBatchScheduler(
+        /*num_batch_threads=*/1, &env, QueueSelectionPolicy::kPriorityRanked);
+
+    QueueOptions priority_queue_options = CreateQueueOptions(
+        /*max_execution_batch_size=*/10, /*input_batch_size_limit=*/10,
+        /*batch_timeout_micros=*/1 * 1000 * 1000, /*max_enqueued_batches=*/2);
+    priority_queue_options.priority_batching_policy =
+        PriorityBatchingPolicy::kPriorityAware;
+
+    QueueOptions fifo_queue_options = CreateQueueOptions(
+        /*max_execution_batch_size=*/10, /*input_batch_size_limit=*/10,
+        /*batch_timeout_micros=*/1 * 1000 * 1000, /*max_enqueued_batches=*/2);
+    fifo_queue_options.priority_batching_policy =
+        PriorityBatchingPolicy::kStrictFifo;
+
+    // The queues are created from the lowest to the highest priority, which is
+    // the order the batch thread scans them in: if the clock advances in the
+    // middle of a scan, the queues left to scan still include the one of the
+    // highest priority.
+    std::unique_ptr<Queue> sheddable_plus_queue =
+        CreateQueue(scheduler, priority_queue_options, callback);
+    std::unique_ptr<Queue> fifo_queue =
+        CreateQueue(scheduler, fifo_queue_options, callback);
+    std::unique_ptr<Queue> critical_ao_queue =
+        CreateQueue(scheduler, priority_queue_options, callback);
+    std::unique_ptr<Queue> critical_lp1_queue =
+        CreateQueue(scheduler, priority_queue_options, callback);
+
+    // FIFO queue has key (kCritical, LP=0, AO=unset, t=0).
+    auto task_sheddable = std::make_unique<FakeTask>(
+        /*size=*/1, Criticality::kSheddablePlus);
+    ASSERT_OK(sheddable_plus_queue->Schedule(&task_sheddable));
+    auto task_fifo =
+        std::make_unique<FakeTask>(/*size=*/2, Criticality::kCritical);
+    ASSERT_OK(fifo_queue->Schedule(&task_fifo));
+    auto task_critical_ao = std::make_unique<FakeTask>(
+        /*size=*/3, Criticality::kCritical, /*status=*/nullptr,
+        /*is_subtask=*/false, /*latency_priority=*/0, /*admission_order=*/1);
+    ASSERT_OK(critical_ao_queue->Schedule(&task_critical_ao));
+    auto task_critical_lp1 = std::make_unique<FakeTask>(
+        /*size=*/4, Criticality::kCritical, /*status=*/nullptr,
+        /*is_subtask=*/false, /*latency_priority=*/1, std::nullopt);
+    ASSERT_OK(critical_lp1_queue->Schedule(&task_critical_lp1));
+
+    env.AdvanceByMicroseconds(2 * 1000 * 1000);
+    all_processed.WaitForNotification();
+
+    // (kCritical, LP=1) > (kCritical, LP=0, AO=1) > FifoQueue (kCritical,
+    // LP=0, AO=unset) > (kSheddablePlus, LP=0, AO=unset).
+    EXPECT_THAT(processed_task_sizes, ElementsAre(4, 3, 2, 1));
+
+    start_teardown.Notify();
+  }
+
+  stop_teardown.Notify();
+}
+
+TEST(SharedBatchSchedulerPriorityAwareCriticalitylessTaskTest,
+     SchedulesTasksInFifoOrder) {
+  using CriticalitylessScheduler =
+      SharedBatchScheduler<FakeTaskWithoutCriticality>;
+  test_util::FakeClockEnv env(Env::Default());
+  absl::Notification start_teardown, stop_teardown;
+  std::unique_ptr<tsl::Thread> teardown_thread =
+      CreateFakeClockAdvancerThread(&env, &start_teardown, &stop_teardown);
+
+  bool callback_called = false;
+  auto callback =
+      [&](std::unique_ptr<Batch<FakeTaskWithoutCriticality>> batch) {
+        callback_called = true;
+        ASSERT_TRUE(batch->IsClosed());
+        ASSERT_EQ(3, batch->num_tasks());
+        EXPECT_EQ(2, batch->task(0).size());
+        EXPECT_EQ(3, batch->task(1).size());
+        EXPECT_EQ(5, batch->task(2).size());
+      };
+  {
+    CriticalitylessScheduler::Options options;
+    options.num_batch_threads = 1;
+    options.env = &env;
+    std::shared_ptr<CriticalitylessScheduler> scheduler;
+    ASSERT_OK(CriticalitylessScheduler::Create(options, &scheduler));
+
+    CriticalitylessScheduler::QueueOptions queue_options;
+    queue_options.priority_batching_policy =
+        PriorityBatchingPolicy::kPriorityAware;
+    queue_options.max_execution_batch_size = 10;
+    queue_options.input_batch_size_limit = 10;
+    queue_options.batch_timeout_micros = 1000 * 1000;
+    queue_options.priority_aware_batching_options.max_queue_depth = 10;
+    queue_options.batch_padding_policy = std::string(kPadUpPolicy);
+
+    std::unique_ptr<BatchScheduler<FakeTaskWithoutCriticality>> queue;
+    ASSERT_OK(scheduler->AddQueue(queue_options, callback, &queue));
+
+    ASSERT_OK(ScheduleTaskWithoutCriticality(2, queue.get()));
+    ASSERT_OK(ScheduleTaskWithoutCriticality(3, queue.get()));
+    ASSERT_OK(ScheduleTaskWithoutCriticality(5, queue.get()));
+
+    start_teardown.Notify();
+  }
+  stop_teardown.Notify();
+  EXPECT_TRUE(callback_called);
 }
 
 #ifdef PLATFORM_GOOGLE
