@@ -19,6 +19,7 @@ according to the XLA SavedModel Specification. It uses `jax2xsm` to convert
 JAX functions to SHLO functions, and `persistence_lib` to save them
 in XSE's format.
 """
+# DO NOT SUBMIT: temporary comment to test Copybara OSS CI on HEAD.
 
 from collections.abc import Callable, Mapping, MutableSequence, Sequence
 import dataclasses
