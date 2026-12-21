@@ -305,7 +305,8 @@ class Interpreter {
           nullptr,
       const std::string& platform_name = "",
       H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr,
-      absl::Span<const int> device_input_indices = {});
+      absl::Span<const int> device_input_indices = {},
+      bool use_output_arena = false);
 
   // Loads the weights from the model.
   // Args:

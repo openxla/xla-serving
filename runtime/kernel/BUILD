@@ -284,6 +284,8 @@ cc_test(
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/hlo/ir:hlo_sharding",
         "@xla//xla/python/ifrt",
+        "@xla//xla/python/ifrt:attribute_map",
+        "@xla//xla/python/ifrt:mock",
         "@xla//xla/tests:test_utils",
         "@xla//xla/tsl/lib/core:status_test_util",
         "@xla//xla/tsl/platform:env",

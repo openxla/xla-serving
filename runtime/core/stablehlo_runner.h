@@ -63,7 +63,8 @@ class StableHloRunner : public StableHloRunnerBase {
       ServingCoreSelector* absl_nullable serving_core_selector,
       H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr,
       std::optional<int64_t> callback_id = std::nullopt,
-      Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance());
+      Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance(),
+      bool use_output_arena = false);
 
   // Virtual destructor is required for safe polymorphic destruction of
   // subclasses.
@@ -90,7 +91,8 @@ class StableHloRunner : public StableHloRunnerBase {
       absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices,
       ServingCoreSelector* absl_nullable serving_core_selector,
       H2DTransferExecutor* absl_nullable h2d_transfer_executor,
-      std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator);
+      std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator,
+      bool use_output_arena);
 
   // Looks up the executable bundle in the cache, uses the shapes of the
   // input (excluding the weights) to determine which executable to use. If not

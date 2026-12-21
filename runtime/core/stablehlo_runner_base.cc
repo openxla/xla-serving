@@ -63,6 +63,7 @@
 #include "xla/pjrt/transpose.h"  // from @xla
 #include "xla/primitive_util.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
+#include "xla/python/ifrt/attribute_map.h"  // from @xla
 #include "xla/python/ifrt/client.h"  // from @xla
 #include "xla/python/ifrt/device.h"  // from @xla
 #include "xla/python/ifrt/device_list.h"  // from @xla
@@ -1169,7 +1170,8 @@ StableHloRunnerBase::StableHloRunnerBase(
     absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices,
     ServingCoreSelector* absl_nullable serving_core_selector,
     H2DTransferExecutor* absl_nullable h2d_transfer_executor,
-    std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator)
+    std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator,
+    bool use_output_arena)
     : model_io_metadata_(std::move(model_io_metadata)),
       default_output_placements_(
           ComputeDefaultOutputPlacements(model_io_metadata_.output_specs)),
@@ -1181,7 +1183,8 @@ StableHloRunnerBase::StableHloRunnerBase(
       weights_(std::move(weights)),
       serving_core_selector_(serving_core_selector),
       h2d_transfer_executor_(h2d_transfer_executor),
-      allocator_(allocator) {}
+      allocator_(allocator),
+      use_output_arena_(use_output_arena) {}
 
 absl::Status StableHloRunnerBase::Init(
     tsl::thread::ThreadPool* absl_nonnull thread_pool) {
@@ -1910,24 +1913,27 @@ StableHloRunnerBase::EnqueueExecution(
         "aliasing, but this model was not.");
   }
 
+  xla::ifrt::LoadedExecutable::ExecuteOptions ifrt_execute_options{
+      .launch_id = xla_launch_id,
+      .fill_status = true,
+      // Executions issued by this runner are independent: data
+      // dependencies are tracked by IFRT array readiness, and Execute()
+      // blocks until completion so chained calls are already ordered.
+      // Use a distinct stream per execution so that backends honoring
+      // `execution_stream_id` (e.g. PjRt CPU, Pathways) do not
+      // serialize concurrent requests on the default stream 0.
+      .execution_stream_id =
+          1 + static_cast<uint32_t>(xla_launch_id) % kNumExecutionStreams,
+  };
+  if (use_output_arena_) {
+    ifrt_execute_options.custom_options =
+        xla::ifrt::AttributeMap(xla::ifrt::AttributeMap::Map{
+            {"use_output_arena", xla::ifrt::AttributeMap::BoolValue(true)}});
+  }
   TF_ASSIGN_OR_RETURN(
       xla::ifrt::LoadedExecutable::ExecuteResult execution_result,
       executable_bundle->ifrt_executable->Execute(
-          absl::MakeSpan(inputs_with_weights),
-          /*options=*/
-          {
-              .launch_id = xla_launch_id,
-              .fill_status = true,
-              // Executions issued by this runner are independent: data
-              // dependencies are tracked by IFRT array readiness, and Execute()
-              // blocks until completion so chained calls are already ordered.
-              // Use a distinct stream per execution so that backends honoring
-              // `execution_stream_id` (e.g. PjRt CPU, Pathways) do not
-              // serialize concurrent requests on the default stream 0.
-              .execution_stream_id =
-                  1 + static_cast<uint32_t>(xla_launch_id) %
-                          kNumExecutionStreams,
-          },
+          absl::MakeSpan(inputs_with_weights), ifrt_execute_options,
           // IFRT requires an explicit device mapping when executing portable
           //  or unbound executables. If the executable already has
           // baked-in devices (bound), we pass std::nullopt to defer to the

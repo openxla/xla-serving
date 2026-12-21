@@ -140,7 +140,8 @@ absl::StatusOr<std::unique_ptr<AotStableHloRunner>> AotStableHloRunner::Create(
       options.base_options.assigned_devices,
       /*serving_core_selector=*/nullptr,
       options.base_options.h2d_transfer_executor,
-      options.base_options.callback_id, options.base_options.allocator));
+      options.base_options.callback_id, options.base_options.allocator,
+      options.base_options.use_output_arena));
 
   runner->aot_memory_regions_ = std::move(options.aot_memory_regions);
 

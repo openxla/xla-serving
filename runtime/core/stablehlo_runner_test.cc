@@ -76,6 +76,7 @@
 #include "xla/pjrt/pjrt_layout.h"  // from @xla
 #include "xla/pjrt/proto/compile_options.pb.h"  // from @xla
 #include "xla/python/ifrt/array.h"  // from @xla
+#include "xla/python/ifrt/attribute_map.h"  // from @xla
 #include "xla/python/ifrt/device.h"  // from @xla
 #include "xla/python/ifrt/device_list.h"  // from @xla
 #include "xla/python/ifrt/dtype.h"  // from @xla
@@ -3140,6 +3141,88 @@ INSTANTIATE_TEST_SUITE_P(
         // Multi-Device Bound.
         AotExecutionTestParams{/*is_portable=*/false, /*num_replicas=*/1,
                                /*num_cores_per_replica=*/2}));
+
+class StableHloRunnerUseOutputArenaTest
+    : public StableHloRunnerAotTest,
+      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(StableHloRunnerUseOutputArenaTest, SetsCustomExecuteOption) {
+  using ::absl_testing::IsOkAndHolds;
+  using ::testing::_;
+  using ::testing::DoAll;
+  using ::testing::Return;
+  using ::testing::SaveArg;
+
+  const bool use_output_arena = GetParam();
+  auto mock_exec = std::make_unique<xla::ifrt::MockLoadedExecutable>();
+  EXPECT_CALL(*mock_exec, client()).WillRepeatedly(Return(ifrt_client.get()));
+  EXPECT_CALL(*mock_exec, name()).WillRepeatedly(Return("mock_exec"));
+  EXPECT_CALL(*mock_exec, devices()).WillRepeatedly(Return(std::nullopt));
+
+  xla::ifrt::LoadedExecutable::ExecuteOptions captured_options;
+  EXPECT_CALL(*mock_exec, Execute(_, _, _))
+      .WillOnce(DoAll(SaveArg<1>(&captured_options),
+                      Return(absl::InternalError("Mock Execution Reached"))));
+
+  std::vector<xla::ifrt::LoadedExecutableRef> executables;
+  executables.push_back(xla::ifrt::LoadedExecutableRef(std::move(mock_exec)));
+
+  std::vector<std::vector<int>> module_kept_var_indices = {{0}};
+  std::vector<ArgSpec> inputs = {
+      {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+       .shape = ArgShape({2, 8}),
+       .ifrt_shape = xla::ifrt::Shape({2, 8}),
+       .sharding = xla::HloSharding::Replicate()}};
+  std::vector<ArgSpec> outputs = {
+      {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+       .shape = ArgShape({2, 8}),
+       .ifrt_shape = xla::ifrt::Shape({2, 8}),
+       .sharding = xla::HloSharding::Replicate()}};
+  std::vector<StableHloIOSpec> io_specs = {
+      {.inputs = std::move(inputs), .outputs = std::move(outputs)}};
+
+  StableHloRunnerAotOptions options{
+      .base_options =
+          {
+              .client = ifrt_client,
+              .thread_pool = thread_pool.get(),
+              .ifrt_loaded_variable_registry = &ifrt_loaded_variable_registry,
+              .weights = {},
+              .assigned_devices = assigned_devices,
+              .use_output_arena = use_output_arena,
+          },
+      .executables = std::move(executables),
+      .stablehlo = CreateMockStableHloTestHelper(
+          std::move(module_kept_var_indices), std::move(io_specs),
+          /*num_weights=*/0),
+      .aot_memory_regions = {},
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<AotStableHloRunner> runner,
+                          AotStableHloRunner::Create(std::move(options)));
+
+  std::vector<xla_serving::Value> values;
+  values.push_back(xla_serving::Value(AsHostBuffer<float>(
+      std::vector<float>(2 * 8, 0.0f), xla::ifrt::Shape({2, 8}))));
+  EXPECT_THAT(runner->Execute(values, RunContext{}).status(),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Mock Execution Reached")));
+
+  if (use_output_arena) {
+    ASSERT_TRUE(captured_options.custom_options.has_value());
+    EXPECT_THAT(captured_options.custom_options->Get<bool>("use_output_arena"),
+                IsOkAndHolds(true));
+  } else {
+    EXPECT_EQ(captured_options.custom_options, std::nullopt);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    StableHloRunnerUseOutputArenaTests, StableHloRunnerUseOutputArenaTest,
+    ::testing::Values(false, true),
+    [](const ::testing::TestParamInfo<bool>& info) {
+      return info.param ? "OutputArenaEnabled" : "OutputArenaDisabled";
+    });
 
 TEST_F(StableHloRunnerAotTest, AotCreateDroppedArguments) {
   // Simulate a model with 3 pre-DCE weights
