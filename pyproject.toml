@@ -82,12 +82,18 @@ llm = [
 
 
 test = [
+    # TODO: Remove these limits when flax releases a version that
+    # works with jax 0.12.2. flax 0.12.12 imports a private jax symbol that
+    # jax 0.12.2 removed.
+    'jax < 0.12.2',
+    'jaxlib < 0.12.2',
     'chex',
     'flax',
     'grpcio',
     'pytest',
     'pytest-xdist',
     'requests',
+    'scipy',  # The keras jax backend needs it. jax >= 0.12.2 does not install it.
     'keras-hub',
     'transformers',
 ]
