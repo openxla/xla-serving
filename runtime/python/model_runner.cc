@@ -140,18 +140,23 @@ ConvertArgsKwargsToInputs(nb::args args, nb::kwargs kwargs,
 // `Signature` is beingused.
 class ModelRunner : public std::enable_shared_from_this<ModelRunner> {
  public:
+  // Creates a ModelRunner. When `enable_batching` is false, ignores
+  // pipeline-level in-graph batching (`batch_options`) so callers can batch
+  // externally; components with a pre-set `use_batching` flag are unchanged.
   static std::shared_ptr<ModelRunner> Create(
       absl::string_view model_name, absl::string_view model_path,
       absl::string_view platform = "",
       absl::string_view target_topology_label = "",
       bool allow_jit_fallback_for_aot = false,
       bool enable_input_r1_optimization = true,
-      bool enable_output_r1_optimization = false) {
+      bool enable_output_r1_optimization = false,
+      bool enable_batching = true) {
     return std::shared_ptr<ModelRunner>(
         new ModelRunner(model_name, model_path, platform, target_topology_label,
                         allow_jit_fallback_for_aot,
                         enable_input_r1_optimization,
-                        enable_output_r1_optimization));
+                        enable_output_r1_optimization,
+                        enable_batching));
   }
 
   // Signature is a wrapper of `xla_serving::Interpreter` exposed to Python for
@@ -204,13 +209,15 @@ class ModelRunner : public std::enable_shared_from_this<ModelRunner> {
               absl::string_view target_topology_label,
               bool allow_jit_fallback_for_aot,
               bool enable_input_r1_optimization,
-              bool enable_output_r1_optimization) {
+              bool enable_output_r1_optimization,
+              bool enable_batching) {
     LOG(INFO) << "Using ModelRunner to load model '" << model_name
               << "' from: " << model_path;
     ThrowIfError(Initialize(model_name, model_path, platform,
                             target_topology_label, allow_jit_fallback_for_aot,
                             enable_input_r1_optimization,
-                            enable_output_r1_optimization),
+                            enable_output_r1_optimization,
+                            enable_batching),
                  "Failed to initialize ModelRunner");
   }
 
@@ -220,7 +227,8 @@ class ModelRunner : public std::enable_shared_from_this<ModelRunner> {
                           absl::string_view target_topology_label,
                           bool allow_jit_fallback_for_aot,
                           bool enable_input_r1_optimization,
-                          bool enable_output_r1_optimization);
+                          bool enable_output_r1_optimization,
+                          bool enable_batching);
   static constexpr int kThreadPoolNumThreads = 16;
   std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool_;
   std::shared_ptr<xla::ifrt::Client> client_;
@@ -236,7 +244,8 @@ absl::Status ModelRunner::Initialize(
     absl::string_view platform, absl::string_view target_topology_label,
     bool allow_jit_fallback_for_aot,
     bool enable_input_r1_optimization,
-    bool enable_output_r1_optimization) {
+    bool enable_output_r1_optimization,
+    bool enable_batching) {
   std::string platform_str(platform);
   if (platform_str.empty()) {
     platform_str = "cpu";
@@ -277,6 +286,7 @@ absl::Status ModelRunner::Initialize(
   create_options->computation_thread_pool = computation_thread_pool_.get();
   create_options->target_topology_label = std::string(target_topology_label);
   create_options->allow_jit_fallback_for_aot = allow_jit_fallback_for_aot;
+  create_options->enable_batching = enable_batching;
   TF_ASSIGN_OR_RETURN(interpreter_,
                       xla_serving::Interpreter::Create(std::move(create_options)));
   return absl::OkStatus();
@@ -393,7 +403,12 @@ NB_MODULE(model_runner, m) {
            nb::arg("platform") = "", nb::arg("target_topology_label") = "",
            nb::arg("allow_jit_fallback_for_aot") = false,
            nb::arg("enable_input_r1_optimization") = true,
-           nb::arg("enable_output_r1_optimization") = false)
+           nb::arg("enable_output_r1_optimization") = false, nb::kw_only(),
+           nb::arg("enable_batching") = true,
+           "Loads an Orbax/Neptune model. Set `enable_batching=False` to "
+           "disable pipeline-level in-graph batching (`batch_options`) when "
+           "batching externally; pre-set component `use_batching` flags are "
+           "unchanged.")
       .def("ifrt_platform_name", &ModelRunner::IfrtPlatformName,
            "Gets the platform name (e.g. 'cpu', 'tpu') of the IFRT client.")
       .def("ifrt_device_count", &ModelRunner::IfrtDeviceCount,
