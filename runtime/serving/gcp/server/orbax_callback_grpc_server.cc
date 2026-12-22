@@ -293,6 +293,86 @@ OrbaxCallbackGrpcServer::ModelEntry::ModelEntry(
   CHECK(interpreter_ != nullptr);
 }
 
+OrbaxCallbackGrpcServer::ModelRegistry::ModelRegistry(
+    absl::flat_hash_map<std::string, std::unique_ptr<ModelEntry>>
+        initial_models)
+    : model_cleanup_thread_pool_(std::make_unique<tsl::thread::ThreadPool>(
+          tsl::Env::Default(), tsl::ThreadOptions(),
+          "OrbaxModelCleanupThreadPool", /*num_threads=*/1)) {
+  absl::MutexLock lock(models_mutex_);
+  models_.reserve(initial_models.size());
+  for (auto& [name, entry] : initial_models) {
+    CHECK(entry != nullptr);
+    CHECK_EQ(name, entry->name());
+    models_[name] = MakeModelEntry(std::move(entry));
+  }
+}
+
+absl_nullable std::shared_ptr<OrbaxCallbackGrpcServer::ModelEntry>
+OrbaxCallbackGrpcServer::ModelRegistry::Lookup(
+    absl::string_view requested_name) {
+  absl::MutexLock lock(models_mutex_);
+  if (requested_name.empty()) {
+    return models_.size() == 1 ? models_.begin()->second : nullptr;
+  }
+  auto it = models_.find(requested_name);
+  return it != models_.end() ? it->second : nullptr;
+}
+
+absl_nonnull std::shared_ptr<OrbaxCallbackGrpcServer::ModelEntry>
+OrbaxCallbackGrpcServer::ModelRegistry::MakeModelEntry(
+    absl_nonnull std::unique_ptr<ModelEntry> entry) {
+  CHECK(entry != nullptr);
+  tsl::thread::ThreadPool* cleanup_pool = model_cleanup_thread_pool_.get();
+  // Defer deletion onto `model_cleanup_thread_pool_` so the last in-flight
+  // `Predict` callback never destroys `Interpreter` / `BatchRunnerOp` inline
+  // on a `SharedBatchScheduler` batch thread (which would self-deadlock in
+  // `Queue::CloseAndWaitUntilEmpty`).
+  return std::shared_ptr<ModelEntry>(
+      entry.release(), [cleanup_pool](ModelEntry* ptr) {
+        cleanup_pool->Schedule([ptr]() { delete ptr; });
+      });
+}
+
+absl::flat_hash_map<std::string,
+                    OrbaxCallbackGrpcServer::ModelRegistry::SnapshotEntry>
+OrbaxCallbackGrpcServer::ModelRegistry::Snapshot() {
+  absl::flat_hash_map<std::string, SnapshotEntry> snapshots;
+  absl::MutexLock lock(models_mutex_);
+  snapshots.reserve(models_.size());
+  for (const auto& [name, entry] : models_) {
+    snapshots[name] = {entry->requested_config(), entry->serving_version()};
+  }
+  return snapshots;
+}
+
+void OrbaxCallbackGrpcServer::ModelRegistry::Swap(
+    absl_nonnull std::shared_ptr<ModelEntry> entry) {
+  CHECK(entry != nullptr);
+  std::string name = entry->name();
+  std::shared_ptr<ModelEntry> old_entry;
+  {
+    absl::MutexLock lock(models_mutex_);
+    old_entry = std::exchange(models_[std::move(name)], std::move(entry));
+  }
+}
+
+void OrbaxCallbackGrpcServer::ModelRegistry::EraseExcept(
+    const absl::flat_hash_set<absl::string_view>& desired_names) {
+  std::vector<std::shared_ptr<ModelEntry>> removed;
+  {
+    absl::MutexLock lock(models_mutex_);
+    for (auto it = models_.begin(); it != models_.end();) {
+      if (!desired_names.contains(it->first)) {
+        removed.push_back(std::move(it->second));
+        models_.erase(it++);
+      } else {
+        ++it;
+      }
+    }
+  }
+}
+
 OrbaxCallbackGrpcServer::OrbaxCallbackGrpcServer(
     absl::flat_hash_map<std::string, std::unique_ptr<ModelEntry>> models,
     std::shared_ptr<xla::ifrt::Client> client,
@@ -308,15 +388,7 @@ OrbaxCallbackGrpcServer::OrbaxCallbackGrpcServer(
       checkpoint_loader_thread_pool_(std::move(checkpoint_loader_thread_pool)),
       options_(std::move(options)),
       orbax_platform_(std::move(orbax_platform)),
-      model_cleanup_thread_pool_(std::make_unique<tsl::thread::ThreadPool>(
-          tsl::Env::Default(), tsl::ThreadOptions(),
-          "OrbaxModelCleanupThreadPool", /*num_threads=*/1)) {
-  absl::MutexLock lock(models_mutex_);
-  models_.reserve(models.size());
-  for (auto& [name, entry] : models) {
-    models_[name] = MakeModelEntry(std::move(entry));
-  }
-}
+      model_registry_(std::move(models)) {}
 
 std::unique_ptr<OrbaxCallbackGrpcServer>
 OrbaxCallbackGrpcServer::CreateForTesting(
@@ -327,21 +399,6 @@ OrbaxCallbackGrpcServer::CreateForTesting(
       /*computation_thread_pool=*/nullptr,
       /*checkpoint_loader_thread_pool=*/nullptr, /*host_allocator=*/nullptr,
       OrbaxCallbackGrpcServerOptions(), /*orbax_platform=*/""));
-}
-
-absl_nonnull std::shared_ptr<OrbaxCallbackGrpcServer::ModelEntry>
-OrbaxCallbackGrpcServer::MakeModelEntry(
-    absl_nonnull std::unique_ptr<ModelEntry> entry) {
-  CHECK(entry != nullptr);
-  tsl::thread::ThreadPool* cleanup_pool = model_cleanup_thread_pool_.get();
-  // Defer deletion onto `model_cleanup_thread_pool_` so the last in-flight
-  // `Predict` callback never destroys `Interpreter` / `BatchRunnerOp` inline
-  // on a `SharedBatchScheduler` batch thread (which would self-deadlock in
-  // `Queue::CloseAndWaitUntilEmpty`).
-  return std::shared_ptr<ModelEntry>(
-      entry.release(), [cleanup_pool](ModelEntry* ptr) {
-        cleanup_pool->Schedule([ptr]() { delete ptr; });
-      });
 }
 
 absl::StatusOr<std::shared_ptr<OrbaxCallbackGrpcServer::ModelEntry>>
@@ -382,7 +439,7 @@ OrbaxCallbackGrpcServer::LoadModel(const ModelConfig& model_config,
 
   auto entry = std::make_unique<ModelEntry>(model_config, model_version,
                                             std::move(interpreter));
-  return MakeModelEntry(std::move(entry));
+  return model_registry_.MakeModelEntry(std::move(entry));
 }
 
 absl::StatusOr<std::unique_ptr<OrbaxCallbackGrpcServer>>
@@ -509,8 +566,10 @@ OrbaxCallbackGrpcServer::Create(const ModelServerConfig& config,
   }
 
   {
-    absl::MutexLock lock(server->models_mutex_);
-    server->models_ = std::move(initial_models);
+    absl::MutexLock reload_lock(server->model_registry_.reload_mutex());
+    for (auto& [name, entry] : initial_models) {
+      server->model_registry_.Swap(std::move(entry));
+    }
   }
   return server;
 }
@@ -529,24 +588,13 @@ absl::Status OrbaxCallbackGrpcServer::ReloadConfig(
 absl::Status OrbaxCallbackGrpcServer::ReloadConfigInternal(
     const ModelServerConfig& config) {
   TF_RETURN_IF_ERROR(ValidateModelServerConfig(config));
-  absl::MutexLock reload_lock(reload_mutex_);
+  absl::MutexLock reload_lock(model_registry_.reload_mutex());
 
-  struct ModelSnapshot {
-    ModelConfig requested_config;
-    int64_t serving_version = 0;
-  };
-  absl::flat_hash_map<std::string, ModelSnapshot> current_snapshots;
-  {
-    absl::MutexLock lock(models_mutex_);
-    current_snapshots.reserve(models_.size());
-    for (const auto& [name, entry] : models_) {
-      current_snapshots[name] = {entry->requested_config(),
-                                 entry->serving_version()};
-    }
-  }
+  absl::flat_hash_map<std::string, ModelRegistry::SnapshotEntry>
+      current_snapshots = model_registry_.Snapshot();
 
   // Validate version update constraints and build the Pass 1 load plan up front
-  // before mutating any model in `models_`.
+  // before mutating any model in `model_registry_`.
   struct LoadPlan {
     const ModelConfig* config = nullptr;
     int64_t target_version = 0;
@@ -600,12 +648,7 @@ absl::Status OrbaxCallbackGrpcServer::ReloadConfigInternal(
       TF_RETURN_IF_ERROR(Warmup(*entry, options_.warmup_all_batch_sizes));
     }
 
-    std::shared_ptr<ModelEntry> old_entry;
-    {
-      absl::MutexLock lock(models_mutex_);
-      old_entry =
-          std::exchange(models_[model_config.name()], std::move(entry));
-    }
+    model_registry_.Swap(std::move(entry));
   }
 
   // Pass 2: Erase removed models only after Pass 1 succeeds so the server is
@@ -618,18 +661,7 @@ absl::Status OrbaxCallbackGrpcServer::ReloadConfigInternal(
     }
   }
   if (has_removals) {
-    std::vector<std::shared_ptr<ModelEntry>> removed;
-    {
-      absl::MutexLock lock(models_mutex_);
-      for (auto it = models_.begin(); it != models_.end();) {
-        if (!desired_names.contains(it->first)) {
-          removed.push_back(std::move(it->second));
-          models_.erase(it++);
-        } else {
-          ++it;
-        }
-      }
-    }
+    model_registry_.EraseExcept(desired_names);
   }
   return absl::OkStatus();
 }
@@ -654,26 +686,10 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::Predict(
 
   absl::Time start_time = absl::Now();
 
-  std::string model_name(request->model_spec().name());
-  std::shared_ptr<ModelEntry> model_entry;
-  bool multiple_models_without_name = false;
-  {
-    absl::MutexLock lock(models_mutex_);
-    if (model_name.empty()) {
-      if (models_.size() == 1) {
-        model_name = models_.begin()->first;
-      } else {
-        multiple_models_without_name = true;
-      }
-    }
-    if (!multiple_models_without_name) {
-      if (auto it = models_.find(model_name); it != models_.end()) {
-        model_entry = it->second;
-      }
-    }
-  }
+  std::shared_ptr<ModelEntry> model_entry =
+      model_registry_.Lookup(request->model_spec().name());
 
-  if (multiple_models_without_name) {
+  if (model_entry == nullptr && request->model_spec().name().empty()) {
     absl::Status status = absl::InvalidArgumentError(
         "Model name not specified in request, and server has multiple "
         "models loaded.");
@@ -685,6 +701,9 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::Predict(
     reactor->Finish(ToGrpcStatus(status));
     return reactor;
   }
+
+  std::string model_name(model_entry != nullptr ? model_entry->name()
+                                                : request->model_spec().name());
 
   auto record_metrics = [start_time, model_name](const absl::Status& status) {
     double latency_ms = absl::ToDoubleMilliseconds(absl::Now() - start_time);
@@ -876,17 +895,11 @@ grpc::ServerUnaryReactor* OrbaxCallbackGrpcServer::GetModelMetadata(
   absl::Time start_time = absl::Now();
   absl::Status status = absl::OkStatus();
 
-  std::string target_model_name(request->model_spec().name());
-  std::shared_ptr<ModelEntry> model_entry;
-  {
-    absl::MutexLock lock(models_mutex_);
-    if (target_model_name.empty() && models_.size() == 1) {
-      target_model_name = models_.begin()->first;
-    }
-    if (auto it = models_.find(target_model_name); it != models_.end()) {
-      model_entry = it->second;
-    }
-  }
+  std::shared_ptr<ModelEntry> model_entry =
+      model_registry_.Lookup(request->model_spec().name());
+  std::string target_model_name(
+      model_entry != nullptr ? model_entry->name()
+                             : request->model_spec().name());
 
   auto record_metrics_on_exit = absl::MakeCleanup([&]() {
     double latency_ms = absl::ToDoubleMilliseconds(absl::Now() - start_time);
