@@ -217,6 +217,7 @@ cc_library(
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/types:span",
         "@xla//xla:shape_util",
+        "@xla//xla/pjrt:pjrt_layout",
         "@xla//xla/python/ifrt",
     ],
 )

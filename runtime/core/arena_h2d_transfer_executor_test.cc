@@ -80,6 +80,7 @@ namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::NiceMock;
 using ::testing::Return;
 
@@ -1447,6 +1448,39 @@ TEST_F(ArenaH2DTransferExecutorTest,
               StatusIs(absl::StatusCode::kUnimplemented));
 }
 
+TEST_F(ArenaH2DTransferExecutorTest, StaticShapeIsUnimplemented) {
+  ArenaH2DTransferExecutor::Options options;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<H2DTransferExecutor> executor,
+                          ArenaH2DTransferExecutor::Create(
+                              client_.get(), thread_pool_.get(), options));
+
+  xla::ifrt::ShardingRef sharding = xla::ifrt::SingleDeviceSharding::Create(
+      device_list_->devices()[0], xla::ifrt::MemoryKind());
+  HostBuffer in =
+      AsHostBuffer<float>({1.0f, 2.0f, 3.0f}, xla::ifrt::Shape({1, 3}));
+
+  // A short input.
+  EXPECT_THAT(executor->ExecuteTransfer(
+                  {in}, {sharding},
+                  {{.static_shape = H2DTransferExecutor::StaticShape{
+                        .shape = xla::ifrt::Shape({4, 3})}}}),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("does not support StaticShape")));
+  // A static shape that is the shape of the input.
+  EXPECT_THAT(executor->ExecuteTransfer(
+                  {in}, {sharding},
+                  {{.static_shape = H2DTransferExecutor::StaticShape{
+                        .shape = xla::ifrt::Shape({1, 3})}}}),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  // An entry without a static shape is a regular input.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<xla::ifrt::ArrayRef> results,
+      executor->ExecuteTransfer({in}, {sharding},
+                                {H2DTransferExecutor::InputShapeInfo()}));
+  ASSERT_EQ(results.size(), 1);
+  EXPECT_EQ(results[0]->shape(), xla::ifrt::Shape({1, 3}));
+}
+
 // Transfers one coalesced and one individually transferred input as
 // undonatable buffers, then runs a program on them to check that execution
 // accepts these buffers and reads the transferred data.
@@ -1584,18 +1618,19 @@ TEST_F(ArenaH2DTransferExecutorTest, TransfersWithPrecomputedOnDeviceShapes) {
   std::vector<xla::ifrt::ShardingRef> shardings = {single_device, single_device,
                                                    replicated};
 
-  std::vector<std::shared_ptr<const xla::Shape>> on_device_shapes;
+  std::vector<H2DTransferExecutor::InputShapeInfo> shape_infos;
   for (const HostBuffer& input : inputs) {
     TF_ASSERT_OK_AND_ASSIGN(
         std::shared_ptr<const xla::Shape> on_device_shape,
         MakeOnDeviceShapeForTest(client_.get(), device, input.dtype(),
                                  input.shape().dims()));
-    on_device_shapes.push_back(std::move(on_device_shape));
+    shape_infos.push_back(
+        {.cached_on_device_shape = std::move(on_device_shape)});
   }
 
   TF_ASSERT_OK_AND_ASSIGN(
       std::vector<xla::ifrt::ArrayRef> results,
-      executor->ExecuteTransfer(inputs, shardings, on_device_shapes));
+      executor->ExecuteTransfer(inputs, shardings, shape_infos));
   ASSERT_EQ(results.size(), 3);
   ExpectAllShardsEq(*results[0], small, {device});
   ExpectAllShardsEq(*results[1], large, {device});
@@ -1605,7 +1640,7 @@ TEST_F(ArenaH2DTransferExecutorTest, TransfersWithPrecomputedOnDeviceShapes) {
     auto* array = xla::ifrt::dyn_cast<xla::ifrt::PjRtArray>(results[i].get());
     ASSERT_NE(array, nullptr);
     EXPECT_EQ(array->pjrt_buffers()[0]->on_device_shape(),
-              *on_device_shapes[i]);
+              *shape_infos[i].cached_on_device_shape);
   }
 }
 
@@ -1625,13 +1660,12 @@ TEST_F(ArenaH2DTransferExecutorTest, ComputesShapesForNullCachedShapes) {
       std::shared_ptr<const xla::Shape> in0_shape,
       MakeOnDeviceShapeForTest(client_.get(), device, in0.dtype(),
                                in0.shape().dims()));
-  std::vector<std::shared_ptr<const xla::Shape>> cached_shapes = {in0_shape,
-                                                                  nullptr};
+  std::vector<H2DTransferExecutor::InputShapeInfo> shape_infos = {
+      {.cached_on_device_shape = in0_shape}, {}};
 
   TF_ASSERT_OK_AND_ASSIGN(
       std::vector<xla::ifrt::ArrayRef> results,
-      executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
-                                cached_shapes));
+      executor->ExecuteTransfer({in0, in1}, {sharding, sharding}, shape_infos));
   ASSERT_EQ(results.size(), 2);
   ExpectAllShardsEq(*results[0], in0, {device});
   ExpectAllShardsEq(*results[1], in1, {device});
@@ -1668,22 +1702,27 @@ TEST_F(ArenaH2DTransferExecutorTest, RejectsInvalidCachedShapes) {
       std::make_shared<const xla::Shape>(std::move(layoutless_shape));
 
   // A cached shape must have the dimensions and element type of its input.
-  EXPECT_THAT(executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
-                                        {wrong_dims, nullptr}),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
-                                        {wrong_dtype, nullptr}),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
+                                {{.cached_on_device_shape = wrong_dims}, {}}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
+                                {{.cached_on_device_shape = wrong_dtype}, {}}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
   // A cached shape must be static and have a layout.
-  EXPECT_THAT(executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
-                                        {dynamic, nullptr}),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
-                                        {layoutless, nullptr}),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
+                                {{.cached_on_device_shape = dynamic}, {}}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
+                                {{.cached_on_device_shape = layoutless}, {}}),
+      StatusIs(absl::StatusCode::kInvalidArgument));
   // A non-empty span must have one entry per input.
   EXPECT_THAT(
-      executor->ExecuteTransfer({in0, in1}, {sharding, sharding}, {nullptr}),
+      executor->ExecuteTransfer({in0, in1}, {sharding, sharding},
+                                {H2DTransferExecutor::InputShapeInfo()}),
       StatusIs(absl::StatusCode::kInvalidArgument));
 }
 

@@ -604,15 +604,20 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>>
 ArenaH2DTransferExecutor::ExecuteTransfer(
     absl::Span<const HostBuffer> inputs,
     absl::Span<const xla::ifrt::ShardingRef> input_shardings,
-    absl::Span<const std::shared_ptr<const xla::Shape>> cached_on_device_shapes)
-    const {
+    absl::Span<const InputShapeInfo> input_shape_infos) const {
   if (inputs.size() != input_shardings.size()) {
     return absl::InvalidArgumentError("inputs and shardings size mismatch");
   }
-  if (!cached_on_device_shapes.empty() &&
-      cached_on_device_shapes.size() != inputs.size()) {
+  if (!input_shape_infos.empty() && input_shape_infos.size() != inputs.size()) {
     return absl::InvalidArgumentError(
-        "cached_on_device_shapes must be empty or have one entry per input");
+        "input_shape_infos must be empty or have one entry per input");
+  }
+  for (size_t i = 0; i < input_shape_infos.size(); ++i) {
+    if (input_shape_infos[i].static_shape.has_value()) {
+      return absl::UnimplementedError(absl::StrCat(
+          "ArenaH2DTransferExecutor does not support StaticShape yet: input #",
+          i, " has static shape ", input_shape_infos[i].static_shape->shape));
+    }
   }
   if (inputs.empty()) {
     return std::vector<xla::ifrt::ArrayRef>();
@@ -644,16 +649,16 @@ ArenaH2DTransferExecutor::ExecuteTransfer(
                         NormalizeSharding(sharding, client_));
     // A cached shape that does not match its input is a caller bug.
     std::shared_ptr<const xla::Shape> cached_on_device_shape;
-    if (!cached_on_device_shapes.empty() &&
-        cached_on_device_shapes[i] != nullptr) {
-      if (!MatchesInput(*cached_on_device_shapes[i], inputs[i])) {
+    if (!input_shape_infos.empty() &&
+        input_shape_infos[i].cached_on_device_shape != nullptr) {
+      cached_on_device_shape = input_shape_infos[i].cached_on_device_shape;
+      if (!MatchesInput(*cached_on_device_shape, inputs[i])) {
         return absl::InvalidArgumentError(absl::StrCat(
             "Cached on-device shape ",
-            xla::ShapeUtil::HumanStringWithLayout(*cached_on_device_shapes[i]),
+            xla::ShapeUtil::HumanStringWithLayout(*cached_on_device_shape),
             " of input #", i, " does not match the input, of dtype ",
             inputs[i].dtype(), " and shape ", inputs[i].shape(), "."));
       }
-      cached_on_device_shape = cached_on_device_shapes[i];
     }
     TF_ASSIGN_OR_RETURN(
         ShardRefs shards,

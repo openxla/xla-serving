@@ -111,8 +111,7 @@ class MockH2DTransferExecutor : public H2DTransferExecutor {
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const xla_serving::HostBuffer> inputs,
       absl::Span<const xla::ifrt::ShardingRef> input_shardings,
-      absl::Span<const std::shared_ptr<const xla::Shape>>
-          cached_on_device_shapes) const override {
+      absl::Span<const InputShapeInfo> input_shape_infos) const override {
     std::vector<xla::ifrt::ArrayRef> result;
     for (int i = 0; i < inputs.size(); ++i) {
       TF_ASSIGN_OR_RETURN(auto array_result,
@@ -134,8 +133,7 @@ class MockErrorH2DTransferExecutor : public H2DTransferExecutor {
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const xla_serving::HostBuffer> inputs,
       absl::Span<const xla::ifrt::ShardingRef> input_shardings,
-      absl::Span<const std::shared_ptr<const xla::Shape>>
-          cached_on_device_shapes) const override {
+      absl::Span<const InputShapeInfo> input_shape_infos) const override {
     return absl::InternalError("Simulated Arena Transfer Failure");
   }
 };
@@ -3694,8 +3692,7 @@ class SingleArrayH2DTransferExecutor : public H2DTransferExecutor {
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const HostBuffer> inputs,
       absl::Span<const xla::ifrt::ShardingRef> input_shardings,
-      absl::Span<const std::shared_ptr<const xla::Shape>>
-          cached_on_device_shapes) const override {
+      absl::Span<const InputShapeInfo> input_shape_infos) const override {
     if (array_ == nullptr) {
       return absl::FailedPreconditionError(
           "SingleArrayH2DTransferExecutor can only be invoked once.");
@@ -3799,10 +3796,12 @@ class ShapeRecordingH2DTransferExecutor : public H2DTransferExecutor {
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const HostBuffer> inputs,
       absl::Span<const xla::ifrt::ShardingRef> input_shardings,
-      absl::Span<const std::shared_ptr<const xla::Shape>>
-          cached_on_device_shapes) const override {
-    received_on_device_shapes_.emplace_back(cached_on_device_shapes.begin(),
-                                            cached_on_device_shapes.end());
+      absl::Span<const InputShapeInfo> input_shape_infos) const override {
+    std::vector<std::shared_ptr<const xla::Shape>>& on_device_shapes =
+        received_on_device_shapes_.emplace_back();
+    for (const InputShapeInfo& info : input_shape_infos) {
+      on_device_shapes.push_back(info.cached_on_device_shape);
+    }
     return std::vector<xla::ifrt::ArrayRef>(inputs.size(), array_);
   }
 

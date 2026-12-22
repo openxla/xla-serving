@@ -33,7 +33,6 @@
 #include "xla/python/ifrt/client.h"  // from @xla
 #include "xla/python/ifrt/sharding.h"  // from @xla
 #include "xla/python/pjrt_ifrt/pjrt_client.h"  // from @xla
-#include "xla/shape.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
 
 namespace xla_serving {
@@ -77,12 +76,12 @@ class ArenaH2DTransferExecutor : public H2DTransferExecutor {
 
   using H2DTransferExecutor::ExecuteTransfer;
 
-  // Returns an error if a cached shape does not match its input.
+  // Returns an error if a cached shape does not match its input. Does not
+  // support static shapes yet: returns Unimplemented if an entry has one.
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> ExecuteTransfer(
       absl::Span<const HostBuffer> inputs,
       absl::Span<const xla::ifrt::ShardingRef> input_shardings,
-      absl::Span<const std::shared_ptr<const xla::Shape>>
-          cached_on_device_shapes) const override;
+      absl::Span<const InputShapeInfo> input_shape_infos) const override;
 
  private:
   ArenaH2DTransferExecutor(
