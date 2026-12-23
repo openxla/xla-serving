@@ -314,8 +314,10 @@ std::shared_ptr<StableHlo> CreateMockStableHloTestHelper(
       StableHlo::Create(std::move(specs)).value().release());
 }
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::_;
+using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::HasSubstr;
 using ::testing::Optional;
@@ -510,6 +512,30 @@ INSTANTIATE_TEST_SUITE_P(
                 }),
             .expected_status =
                 absl::InvalidArgumentError("Expected concrete shape"),
+        },
+        // Test for creation failure due to an upper-bound input whose leading
+        // dimension has no known size.
+        {
+            .test_name = "UpperBoundInputWithUnknownLeadingDimError",
+            .model_path = kSimpleDynamicShapeModelPath,
+            .stablehlo_spec = {
+                .inputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                            .shape = ArgShape({std::nullopt, std::nullopt}),
+                            .sharding = xla::HloSharding::Replicate(),
+                            .leading_dim_is_upper_bound = true},
+                           {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                            .shape = ArgShape({std::nullopt, 3}),
+                            .sharding = xla::HloSharding::Replicate()},
+                           {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                            .shape = ArgShape({}),
+                            .sharding = xla::HloSharding::Replicate()}},
+                .outputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                             .shape = ArgShape({std::nullopt, 3}),
+                             .sharding = xla::HloSharding::Replicate()}},
+                .mlir_module_kept_var_idx = {0, 1, 2},
+            },
+            .expected_status = absl::InvalidArgumentError(
+                "no leading dimension of a known size"),
         },
         // TODO: Add more failure tests for errors occurring
         // during model loading, io_spec validation, platform index setting etc.
@@ -1441,6 +1467,136 @@ TEST(StableHloRunnerTest, ArenaTransferFailure) {
   EXPECT_THAT(runner->Execute(value_inputs, RunContext{}),
               StatusIs(absl::StatusCode::kInternal,
                        HasSubstr("Simulated Arena Transfer Failure")));
+}
+
+// Returns a shape bucket with one weight and two user inputs. User input 0,
+// f32[4,2], is an upper-bound input.
+StableHlo::Spec BucketWithUpperBoundInput() {
+  return {
+      .inputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                  .shape = ArgShape{3},
+                  .sharding = xla::HloSharding::Replicate()},
+                 {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                  .shape = ArgShape({4, 2}),
+                  .sharding = xla::HloSharding::Replicate(),
+                  .leading_dim_is_upper_bound = true},
+                 {.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                  .shape = ArgShape({4, 8}),
+                  .sharding = xla::HloSharding::Replicate()}},
+      .outputs = {{.dtype = xla::ifrt::DType(xla::ifrt::DType::kF32),
+                   .shape = ArgShape({4, 2}),
+                   .sharding = xla::HloSharding::Replicate()}},
+      .mlir_module = std::string("mock_mlir"),
+      .mlir_module_kept_var_idx = {0, 1, 2},
+  };
+}
+
+// Returns `GetUserInputUpperBounds()` for a model with the shape `buckets`,
+// which have one weight and two user inputs like `BucketWithUpperBoundInput()`.
+absl::StatusOr<std::vector<std::optional<int64_t>>> UserInputUpperBoundsOf(
+    std::vector<StableHlo::Spec> buckets) {
+  TF_ASSIGN_OR_RETURN(std::unique_ptr<StableHlo> stablehlo,
+                      StableHlo::Create(std::move(buckets)));
+  return GetUserInputUpperBounds(*stablehlo, /*num_weights=*/1,
+                                 /*num_user_inputs=*/2);
+}
+
+TEST(GetUserInputUpperBoundsTest, ReturnsUpperBoundOfUpperBoundInput) {
+  EXPECT_THAT(UserInputUpperBoundsOf({BucketWithUpperBoundInput()}),
+              IsOkAndHolds(ElementsAre(Optional(4), Eq(std::nullopt))));
+}
+
+TEST(GetUserInputUpperBoundsTest, ReturnsNulloptsWithoutUpperBoundInput) {
+  StableHlo::Spec bucket = BucketWithUpperBoundInput();
+  bucket.inputs[1].leading_dim_is_upper_bound = false;
+
+  // The result has one entry per user input.
+  EXPECT_THAT(UserInputUpperBoundsOf({bucket}),
+              IsOkAndHolds(ElementsAre(Eq(std::nullopt), Eq(std::nullopt))));
+}
+
+TEST(GetUserInputUpperBoundsTest, AcceptsSameUpperBoundInEveryBucket) {
+  // The buckets differ in another dimension of the upper-bound input.
+  StableHlo::Spec other_bucket = BucketWithUpperBoundInput();
+  other_bucket.inputs[1].shape = ArgShape({4, 16});
+
+  EXPECT_THAT(
+      UserInputUpperBoundsOf({BucketWithUpperBoundInput(), other_bucket}),
+      IsOkAndHolds(ElementsAre(Optional(4), Eq(std::nullopt))));
+}
+
+TEST(GetUserInputUpperBoundsTest, AcceptsUnknownSizeOfOtherDimension) {
+  StableHlo::Spec bucket = BucketWithUpperBoundInput();
+  bucket.inputs[1].shape = ArgShape({4, std::nullopt});
+
+  EXPECT_THAT(UserInputUpperBoundsOf({bucket}),
+              IsOkAndHolds(ElementsAre(Optional(4), Eq(std::nullopt))));
+}
+
+TEST(GetUserInputUpperBoundsTest, RejectsDifferentUpperBoundsInBuckets) {
+  StableHlo::Spec other_bucket = BucketWithUpperBoundInput();
+  other_bucket.inputs[1].shape = ArgShape({8, 2});
+
+  EXPECT_THAT(
+      UserInputUpperBoundsOf({BucketWithUpperBoundInput(), other_bucket}),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("4 in bucket #0 and 8 in bucket #1")));
+}
+
+TEST(GetUserInputUpperBoundsTest, RejectsInputMarkedInOnlyOneBucket) {
+  StableHlo::Spec unmarked_bucket = BucketWithUpperBoundInput();
+  unmarked_bucket.inputs[1].leading_dim_is_upper_bound = false;
+
+  EXPECT_THAT(
+      UserInputUpperBoundsOf({BucketWithUpperBoundInput(), unmarked_bucket}),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("4 in bucket #0 and none in bucket #1")));
+  EXPECT_THAT(
+      UserInputUpperBoundsOf({unmarked_bucket, BucketWithUpperBoundInput()}),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("none in bucket #0 and 4 in bucket #1")));
+}
+
+TEST(GetUserInputUpperBoundsTest, RejectsUnknownSizeOfLeadingDimension) {
+  StableHlo::Spec bucket = BucketWithUpperBoundInput();
+  bucket.inputs[1].shape = ArgShape({std::nullopt, 2});
+
+  EXPECT_THAT(UserInputUpperBoundsOf({bucket}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("no leading dimension of a known size")));
+}
+
+TEST(GetUserInputUpperBoundsTest, RejectsScalarUpperBoundInput) {
+  StableHlo::Spec bucket = BucketWithUpperBoundInput();
+  bucket.inputs[1].shape = ArgShape();
+
+  EXPECT_THAT(UserInputUpperBoundsOf({bucket}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("no leading dimension of a known size")));
+}
+
+TEST(CreateFromStableHloTest, RecordsUpperBoundOfUpperBoundInput) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHlo> stablehlo,
+                          StableHlo::Create({BucketWithUpperBoundInput()}));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      ModelIoMetadata model_io_metadata,
+      ModelIoMetadata::CreateFromStableHlo(*stablehlo, /*num_weights=*/1));
+
+  EXPECT_THAT(model_io_metadata.user_input_upper_bounds,
+              ElementsAre(Optional(4), Eq(std::nullopt)));
+}
+
+TEST(CreateFromStableHloTest, RejectsUnknownSizeOfLeadingDimension) {
+  StableHlo::Spec bucket = BucketWithUpperBoundInput();
+  bucket.inputs[1].shape = ArgShape({std::nullopt, 2});
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<StableHlo> stablehlo,
+                          StableHlo::Create({bucket}));
+
+  EXPECT_THAT(
+      ModelIoMetadata::CreateFromStableHlo(*stablehlo, /*num_weights=*/1),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("no leading dimension of a known size")));
 }
 
 class StableHloRunnerExecuteOptionsTest : public ::testing::Test {

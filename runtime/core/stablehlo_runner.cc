@@ -148,6 +148,8 @@ StableHloRunner::StableHloRunner(
               .num_user_inputs = loaded_stablehlo->num_user_inputs(),
               .num_outputs = loaded_stablehlo->num_outputs(),
               .has_streaming = loaded_stablehlo->has_streaming(),
+              .user_input_upper_bounds =
+                  loaded_stablehlo->user_input_upper_bounds(),
           },
           client, ifrt_loaded_variable_registry, std::move(weights),
           std::move(assigned_device_list), std::move(assigned_devices),
