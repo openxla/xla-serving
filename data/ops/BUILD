@@ -30,7 +30,9 @@ py_test(
         "@xla_serving//data/kernels/cpu_embedding:cpu_embedding_lookup_transform_pybind",
         "@xla_serving//data/kernels/cpu_embedding:cpu_embedding_py_pb2",
         "@xla_serving//data/kernels/cpu_embedding:cpu_embedding_serializer_pybind",
+        "@xla_serving//data/kernels/cpu_embedding:dense_cpu_embedding_lookup_py_pb2",
         "@xla_serving//data/kernels/cpu_embedding:unpack_host_buffer_vector_module",
+        "@xla_serving//data/processor/proto:transform_config_py_pb2",  # buildcleaner: keep (OSS Bazel strips py_deps)
         "@xla_serving//data/processor/python:composite_processor_pybind",
         "@xla_serving//data/processor/python:shape_dtype_struct",
         "@xla_serving_pypi//jax",
