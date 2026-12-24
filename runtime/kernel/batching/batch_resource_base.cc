@@ -1114,8 +1114,8 @@ absl::Status BatchResourceBase::LookupOrCreateBatcherQueue(
     int max_batch_size, tsl::thread::ThreadPool* thread_pool,
     std::vector<std::unique_ptr<BatchTask>>* output_tasks, Allocator* allocator,
     std::vector<RaggedInputSpec> ragged_inputs) {
-  std::shared_ptr<BatchTask> input_task = std::move(*input_task_ptr);
-  const int64_t input_task_size = input_task->size();
+  const BatchTask& input_task_ref = **input_task_ptr;
+  const int64_t input_task_size = input_task_ref.size();
   DCHECK_GT(input_task_size, 0);
 
   const internal::InputSplitMetadata input_split_metadata(
@@ -1123,6 +1123,103 @@ absl::Status BatchResourceBase::LookupOrCreateBatcherQueue(
 
   const absl::FixedArray<int>& task_sizes = input_split_metadata.task_sizes();
   const int num_batches = task_sizes.size();
+
+  std::vector<int64_t> output_task_sizes;
+  output_task_sizes.resize(num_batches);
+  for (int i = 0; i < num_batches; i++) {
+    output_task_sizes[i] = task_sizes[i];
+  }
+
+  // Split all input buffers before taking ownership of `*input_task_ptr` or
+  // mutating `output_tasks` / `input_task->output`, so any failure leaves the
+  // caller's task intact and does not leak an IncrementalBarrier.
+  const int num_input_buffers = input_task_ref.inputs.size();
+  std::vector<std::vector<HostBuffer>> all_split_buffers;
+  all_split_buffers.reserve(num_input_buffers);
+
+  for (int i = 0; i < num_input_buffers; ++i) {
+    InputClassification classification;
+    if (absl::GetFlag(FLAGS_xla_serving_support_batching_for_ragged_inputs)) {
+      classification = ClassifyInput(i, ragged_inputs);
+    } else {
+      classification = {kDense};
+    }
+
+    std::vector<HostBuffer> split_buffers;
+    split_buffers.reserve(num_batches);
+
+    if (classification.type == kDense) {
+      const HostBuffer& input_buffer = input_task_ref.inputs[i];
+      absl::StatusOr<std::vector<HostBuffer>> split_res =
+          input_buffer.SplitAlongFirstDimension(output_task_sizes, allocator);
+      if (!split_res.ok()) {
+        return absl::InternalError(absl::StrCat(
+            "When splitting input, HostBuffer split operation failed: ",
+            split_res.status().message()));
+      }
+      split_buffers = std::move(*split_res);
+    } else if (classification.type == kRaggedRowSplits) {
+      const HostBuffer& original_splits = input_task_ref.inputs[i];
+      int64_t current_logical_offset = 0;
+      for (int j = 0; j < num_batches; ++j) {
+        int64_t split_size = output_task_sizes[j];
+        absl::StatusOr<HostBuffer> sub_splits = CloneAndModifySplits(
+            original_splits, current_logical_offset,
+            current_logical_offset + split_size, allocator);
+        if (!sub_splits.ok()) {
+          return sub_splits.status();
+        }
+        split_buffers.push_back(std::move(*sub_splits));
+        current_logical_offset += split_size;
+      }
+    } else if (classification.type == kRaggedFlatValues) {
+      int splits_index = classification.option->row_splits_index;
+      const HostBuffer& original_splits = input_task_ref.inputs[splits_index];
+      const HostBuffer& original_values = input_task_ref.inputs[i];
+
+      int64_t current_logical_offset = 0;
+      std::vector<int64_t> val_sizes;
+      val_sizes.reserve(num_batches);
+      for (int j = 0; j < num_batches; ++j) {
+        int64_t split_size = output_task_sizes[j];
+
+        int64_t start_val_offset = 0;
+        int64_t end_val_offset = 0;
+
+        if (original_splits.dtype().kind() == xla::ifrt::DType::kS32) {
+          auto splits_flat = original_splits.flat<int32_t>();
+          start_val_offset = splits_flat(current_logical_offset);
+          end_val_offset = splits_flat(current_logical_offset + split_size);
+        } else if (original_splits.dtype().kind() == xla::ifrt::DType::kS64) {
+          auto splits_flat = original_splits.flat<int64_t>();
+          start_val_offset = splits_flat(current_logical_offset);
+          end_val_offset = splits_flat(current_logical_offset + split_size);
+        } else {
+          return absl::InvalidArgumentError("Unsupported splits dtype");
+        }
+        val_sizes.push_back(end_val_offset - start_val_offset);
+        current_logical_offset += split_size;
+      }
+
+      absl::StatusOr<std::vector<HostBuffer>> split_res =
+          original_values.SplitAlongFirstDimension(val_sizes, allocator);
+      if (!split_res.ok()) {
+        return split_res.status();
+      }
+      split_buffers = std::move(*split_res);
+    }
+
+    if (split_buffers.size() != output_task_sizes.size()) {
+      return absl::InternalError(absl::StrCat(
+          "When splitting input, HostBuffer split operation did not work as "
+          "expected; got ",
+          split_buffers.size(), " splits; expected ",
+          output_task_sizes.size()));
+    }
+    all_split_buffers.push_back(std::move(split_buffers));
+  }
+
+  std::shared_ptr<BatchTask> input_task = std::move(*input_task_ptr);
 
   std::optional<InputSubtaskInfo> input_subtask_info = std::nullopt;
   std::shared_ptr<BufferMatrix> split_task_output;
@@ -1147,10 +1244,10 @@ absl::Status BatchResourceBase::LookupOrCreateBatcherQueue(
   // `split_task_done_callback` runs only after all split tasks are
   // complete.
   absl::AnyInvocable<void()> split_task_done_callback =
-      [input_task, split_task_output,
-       input_subtask_info, execute_context = input_task->context,
-       num_output = input_task->num_outputs,
-       thread_pool = thread_pool, allocator = allocator]() mutable {
+      [input_task, split_task_output, input_subtask_info,
+       execute_context = input_task->context,
+       num_output = input_task->num_outputs, thread_pool = thread_pool,
+       allocator = allocator]() mutable {
         // TODO: Add input_task status check once the eviction is
         // supported.
         absl::Status task_status = input_task->status->status();
@@ -1200,13 +1297,8 @@ absl::Status BatchResourceBase::LookupOrCreateBatcherQueue(
       };
   IncrementalBarrier barrier(std::move(split_task_done_callback));
 
-  std::vector<int64_t> output_task_sizes;
-  output_task_sizes.resize(num_batches);
-  for (int i = 0; i < num_batches; i++) {
-    output_task_sizes[i] = task_sizes[i];
-  }
-
-  output_tasks->reserve(num_batches);
+  const size_t output_base = output_tasks->size();
+  output_tasks->reserve(output_base + num_batches);
   for (int i = 0; i < num_batches; i++) {
     auto callback = barrier.Inc();
     std::unique_ptr<BatchTask> subtask = input_task->CreateSplitTask(
@@ -1217,94 +1309,10 @@ absl::Status BatchResourceBase::LookupOrCreateBatcherQueue(
     output_tasks->push_back(std::move(subtask));
   }
 
-  const int num_input_buffers = input_task->inputs.size();
-
-  // Splits each input buffer according to `output_task_sizes`, and
-  // initializes input of `output_tasks` with split results.
   for (int i = 0; i < num_input_buffers; ++i) {
-    InputClassification classification;
-    if (absl::GetFlag(FLAGS_xla_serving_support_batching_for_ragged_inputs)) {
-      classification = ClassifyInput(i, ragged_inputs);
-    } else {
-      classification = {kDense};
-    }
-
-    std::vector<HostBuffer> split_buffers;
-    split_buffers.reserve(num_batches);
-
-    if (classification.type == kDense) {
-      const HostBuffer& input_buffer = input_task->inputs[i];
-      absl::StatusOr<std::vector<HostBuffer>> split_res =
-          input_buffer.SplitAlongFirstDimension(output_task_sizes, allocator);
-      if (!split_res.ok()) {
-        return absl::InternalError(absl::StrCat(
-            "When splitting input, HostBuffer split operation failed: ",
-            split_res.status().message()));
-      }
-      split_buffers = std::move(*split_res);
-    } else if (classification.type == kRaggedRowSplits) {
-      const HostBuffer& original_splits = input_task->inputs[i];
-      int64_t current_logical_offset = 0;
-      for (int j = 0; j < num_batches; ++j) {
-        int64_t split_size = output_task_sizes[j];
-        absl::StatusOr<HostBuffer> sub_splits = CloneAndModifySplits(
-            original_splits, current_logical_offset,
-            current_logical_offset + split_size, allocator);
-        if (!sub_splits.ok()) {
-          return sub_splits.status();
-        }
-        split_buffers.push_back(std::move(*sub_splits));
-        current_logical_offset += split_size;
-      }
-    } else if (classification.type == kRaggedFlatValues) {
-      int splits_index = classification.option->row_splits_index;
-      const HostBuffer& original_splits = input_task->inputs[splits_index];
-      const HostBuffer& original_values = input_task->inputs[i];
-
-      int64_t current_logical_offset = 0;
-      std::vector<int64_t> val_sizes;
-      val_sizes.reserve(num_batches);
-      for (int j = 0; j < num_batches; ++j) {
-        int64_t split_size = output_task_sizes[j];
-
-        int64_t start_val_offset = 0;
-        int64_t end_val_offset = 0;
-
-        if (original_splits.dtype().kind() == xla::ifrt::DType::kS32) {
-          auto splits_flat = original_splits.flat<int32_t>();
-          start_val_offset = splits_flat(current_logical_offset);
-          end_val_offset = splits_flat(current_logical_offset + split_size);
-        } else if (original_splits.dtype().kind() == xla::ifrt::DType::kS64) {
-          auto splits_flat = original_splits.flat<int64_t>();
-          start_val_offset = splits_flat(current_logical_offset);
-          end_val_offset = splits_flat(current_logical_offset + split_size);
-        } else {
-          return absl::InvalidArgumentError("Unsupported splits dtype");
-        }
-        val_sizes.push_back(end_val_offset - start_val_offset);
-        current_logical_offset += split_size;
-      }
-
-      absl::StatusOr<std::vector<HostBuffer>> split_res =
-          original_values.SplitAlongFirstDimension(val_sizes, allocator);
-      if (!split_res.ok()) {
-        return split_res.status();
-      }
-      split_buffers = std::move(*split_res);
-    }
-
-    if (split_buffers.size() != output_task_sizes.size()) {
-      return absl::InternalError(absl::StrCat(
-          "When splitting input, HostBuffer split operation did not work as "
-          "expected; got ",
-          split_buffers.size(), " splits; expected ",
-          output_task_sizes.size()));
-    }
-    for (int j = 0; j < output_tasks->size(); ++j) {
-      BatchTask& output_task = *((*output_tasks)[j]);
-      auto moved_buffer_iter = std::next(split_buffers.begin(), j);
-      std::move(moved_buffer_iter, moved_buffer_iter + 1,
-                std::back_inserter(output_task.inputs));
+    for (int j = 0; j < num_batches; ++j) {
+      (*output_tasks)[output_base + j]->inputs.push_back(
+          std::move(all_split_buffers[i][j]));
     }
   }
   return absl::OkStatus();
