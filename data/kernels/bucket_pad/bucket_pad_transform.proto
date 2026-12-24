@@ -31,4 +31,8 @@ message BucketPadArgs {
 
   // Fill value for padding. If not set, defaults to 0.
   xla_serving.data.composite.utils.DefaultValue pad_value = 3;
+
+  // Optional metric name for tsl::monitoring observability. When empty,
+  // metrics are not recorded.
+  string metric_name = 4;
 }

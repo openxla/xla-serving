@@ -14,9 +14,15 @@
 
 """Tests for BucketPadTransform and bucket_pad op."""
 
+from unittest import mock
+
 from absl.testing import absltest
 import numpy as np
+
+from data.kernels.bucket_pad import bucket_pad_transform_pb2
+from data.kernels.bucket_pad import bucket_pad_transform_pybind
 from data.ops import bucket_pad
+from data.processor.cc.utils import default_value_pb2
 from data.processor.python import composite_processor_pybind
 
 
@@ -97,7 +103,9 @@ class BucketPadOpTest(absltest.TestCase):
       self.assertEqual(output_arr.shape, (2, 4, 0))
 
   def test_dynamic_partial_shape_with_zero_dim(self):
-    t = bucket_pad.BucketPadTransform(target_dimensions=[16, 32], axis=1)
+    t = bucket_pad.BucketPadTransform(
+        target_dimensions=[16, 32], axis=1, metric_name="cand_items"
+    )
     ctx = composite_processor_pybind.ShapeInferenceContext()
     ctx.inputs = [
         composite_processor_pybind.ShapeInferenceValue(
@@ -110,12 +118,96 @@ class BucketPadOpTest(absltest.TestCase):
     self.assertLen(ctx.outputs, 1)
     self.assertEqual(ctx.outputs[0].spec().shape, (None, 16, 4))
 
+  def test_metric_name_execution_and_proto_round_trip(self):
+    t = bucket_pad.BucketPadTransform(
+        target_dimensions=[4, 8],
+        axis=1,
+        pad_value=-2.0,
+        metric_name="candidate_items",
+    )
+    proto_cfg = t.transform.to_proto()
+    self.assertEqual(proto_cfg.op_name, "BucketPadTransform")
+    args = bucket_pad_transform_pb2.BucketPadArgs()
+    self.assertTrue(proto_cfg.detail.Unpack(args))
+    self.assertEqual(args.metric_name, "candidate_items")
+
+    restored = composite_processor_pybind.TransformBase.from_proto(proto_cfg)
+    restored_args = bucket_pad_transform_pb2.BucketPadArgs()
+    self.assertTrue(restored.to_proto().detail.Unpack(restored_args))
+    self.assertEqual(restored_args.metric_name, "candidate_items")
+
+    input_arr = np.array([[1.0, 2.0]], dtype=np.float32)
+    host_buffer = composite_processor_pybind.HostBuffer.from_dlpack(input_arr)
+    output_arr = np.from_dlpack(t(host_buffer))
+    np.testing.assert_array_equal(
+        output_arr, np.array([[1.0, 2.0, -2.0, -2.0]], dtype=np.float32)
+    )
+
+  def test_functional_bucket_pad_with_metric_name(self):
+    input_arr = np.array([[1.0, 2.0]], dtype=np.float32)
+    host_buffer = composite_processor_pybind.HostBuffer.from_dlpack(input_arr)
+    with mock.patch.object(
+        bucket_pad, "BucketPadTransform", wraps=bucket_pad.BucketPadTransform
+    ) as mock_cls:
+      output_arr = np.from_dlpack(
+          bucket_pad.bucket_pad(
+              host_buffer,
+              target_dimensions=[4, 8],
+              axis=1,
+              pad_value=-3.0,
+              metric_name="functional_metric",
+          )
+      )
+    mock_cls.assert_called_once_with(
+        [4, 8], axis=1, pad_value=-3.0, metric_name="functional_metric"
+    )
+    np.testing.assert_array_equal(
+        output_arr, np.array([[1.0, 2.0, -3.0, -3.0]], dtype=np.float32)
+    )
+
+  def test_pybind_constructor_overloads(self):
+    input_arr = np.array([[1, 2]], dtype=np.int32)
+    host_buffer = composite_processor_pybind.HostBuffer.from_dlpack(input_arr)
+    pad_proto = default_value_pb2.DefaultValue(int_value=-5)
+
+    # 3-arg legacy overload defaults metric_name to empty.
+    t3 = bucket_pad_transform_pybind.BucketPadTransform([4, 8], 1, pad_proto)
+    np.testing.assert_array_equal(
+        np.from_dlpack(t3(host_buffer)),
+        np.array([[1, 2, -5, -5]], dtype=np.int32),
+    )
+    t3_args = bucket_pad_transform_pb2.BucketPadArgs()
+    self.assertTrue(t3.to_proto().detail.Unpack(t3_args))
+    self.assertEqual(t3_args.metric_name, "")
+
+    # 4-arg overload with keyword arguments.
+    t4 = bucket_pad_transform_pybind.BucketPadTransform(
+        target_dimensions=[4, 8],
+        axis=1,
+        pad_value=pad_proto,
+        metric_name="kw_metric",
+    )
+    t4_args = bucket_pad_transform_pb2.BucketPadArgs()
+    self.assertTrue(t4.to_proto().detail.Unpack(t4_args))
+    self.assertEqual(t4_args.metric_name, "kw_metric")
+    np.testing.assert_array_equal(
+        np.from_dlpack(t4(host_buffer)),
+        np.array([[1, 2, -5, -5]], dtype=np.int32),
+    )
+
   def test_exceeds_max_bucket_raises(self):
     input_arr = np.zeros((1, 10), dtype=np.float32)
     host_buffer = composite_processor_pybind.HostBuffer.from_dlpack(input_arr)
 
-    with self.assertRaises(Exception):
-      bucket_pad.bucket_pad(host_buffer, target_dimensions=[4, 8], axis=1)
+    with self.assertRaisesRegex(
+        Exception, "exceeds maximum target bucket dimension"
+    ):
+      bucket_pad.bucket_pad(
+          host_buffer,
+          target_dimensions=[4, 8],
+          axis=1,
+          metric_name="overflow_metric",
+      )
 
 
 if __name__ == "__main__":
