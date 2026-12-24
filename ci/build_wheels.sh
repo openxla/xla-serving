@@ -119,6 +119,7 @@ if [[ "${XSE_WRITE_TO_BAZEL_REMOTE_CACHE:-0}" == "1" ]]; then
 fi
 BAZEL_FLAGS=(
   -c opt
+  --linkopt=-Wl,--strip-all
   "--@rules_python//python/config_settings:python_version=${XSE_PYTHON_VERSION}"
   "--config=${CACHE_CONFIG}"
   --output_filter=DONT_MATCH_ANYTHING
