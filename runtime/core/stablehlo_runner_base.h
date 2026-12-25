@@ -98,6 +98,9 @@ struct StableHloRunnerOptions {
   H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr;
   // Host memory allocator used for D2H output `HostBuffer` allocations.
   Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance();
+  // If true, sets the `use_output_arena` IFRT custom execute option so PJRT
+  // allocates non-donated outputs from a single output arena (TPU only).
+  bool use_output_arena = false;
 };
 
 class StableHloRunnerBase {
@@ -545,7 +548,8 @@ class StableHloRunnerBase {
       ServingCoreSelector* absl_nullable serving_core_selector = nullptr,
       H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr,
       std::optional<int64_t> callback_id = std::nullopt,
-      Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance());
+      Allocator* absl_nonnull allocator = DefaultAllocator::GetInstance(),
+      bool use_output_arena = false);
 
   // Looks up the executable bundle in the cache, uses the shapes of the
   // input (excluding the weights) to determine which executable to use. If not
@@ -663,6 +667,7 @@ class StableHloRunnerBase {
   H2DTransferExecutor* const absl_nullable h2d_transfer_executor_;
   // NOT OWNED.
   Allocator* const absl_nonnull allocator_;
+  const bool use_output_arena_;
   absl::flat_hash_map<xla::ifrt::DeviceListRef,
                       std::unique_ptr<ResourcesPerDeviceList>>
       device_list_to_resources_map_;

@@ -140,7 +140,8 @@ StableHloRunner::StableHloRunner(
     absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices,
     ServingCoreSelector* absl_nullable serving_core_selector,
     H2DTransferExecutor* absl_nullable h2d_transfer_executor,
-    std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator)
+    std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator,
+    bool use_output_arena)
     : StableHloRunnerBase(
           ModelIoMetadata{
               .weight_specs = loaded_stablehlo->weight_specs(),
@@ -151,8 +152,8 @@ StableHloRunner::StableHloRunner(
           },
           client, ifrt_loaded_variable_registry, std::move(weights),
           std::move(assigned_device_list), std::move(assigned_devices),
-          serving_core_selector, h2d_transfer_executor, callback_id,
-          allocator),
+          serving_core_selector, h2d_transfer_executor, callback_id, allocator,
+          use_output_arena),
       loaded_stablehlo_(std::move(loaded_stablehlo)),
       compile_options_(std::move(compile_options)),
       persistent_compilation_cache_(persistent_compilation_cache),
@@ -172,7 +173,8 @@ absl::StatusOr<std::unique_ptr<StableHloRunner>> StableHloRunner::Create(
     absl_nonnull std::shared_ptr<const AssignedDevices> assigned_devices,
     ServingCoreSelector* absl_nullable serving_core_selector,
     H2DTransferExecutor* absl_nullable h2d_transfer_executor,
-    std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator) {
+    std::optional<int64_t> callback_id, Allocator* absl_nonnull allocator,
+    bool use_output_arena) {
   if (!stablehlo) {
     return absl::InvalidArgumentError(
         "`StableHlo` should be non-null when creating `StableHloRunner`");
@@ -224,7 +226,7 @@ absl::StatusOr<std::unique_ptr<StableHloRunner>> StableHloRunner::Create(
       ifrt_loaded_variable_registry, std::move(weights), assigned_device_list,
       compilation_environment_proto, persistent_compilation_cache, optimizer,
       assigned_devices, serving_core_selector, h2d_transfer_executor,
-      callback_id, allocator));
+      callback_id, allocator, use_output_arena));
   TF_RETURN_IF_ERROR(runner->Init(thread_pool));
   return runner;
 }

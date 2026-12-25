@@ -44,6 +44,7 @@ inline constexpr absl::string_view kServingCoreSelector =
 inline constexpr absl::string_view kAllocator = "allocator";
 inline constexpr absl::string_view kH2DTransferExecutor =
     "h2d_transfer_executor";
+inline constexpr absl::string_view kUseOutputArena = "use_output_arena";
 inline constexpr absl::string_view kStableCallbackId = "stable_callback_id";
 
 // Constants for AOT execution path.
