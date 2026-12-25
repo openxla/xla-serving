@@ -69,6 +69,10 @@ class TfSavedModelRunner {
           std::nullopt,
       WorkQueueFactory work_queue_factory = nullptr);
 
+  // Creates default options to load the TF SavedModel with lazy loading via
+  // TFRT's `GraphExecutor`.
+  static tensorflow::tfrt_stub::SavedModel::Options GetDefaultLoadOptions();
+
   // Executes a certain TF function in the TF SavedModel with the given inputs.
   // `inputs` contains pairs of <input_tensor_name, input_tensor>. Each input
   // tensor name must be present in `GetInputNames(function_name)`.
@@ -124,9 +128,6 @@ class TfSavedModelRunner {
                               WorkQueueFactory work_queue_factory = nullptr)
       : tfrt_loaded_saved_model_(std::move(tfrt_loaded_saved_model)),
         work_queue_factory_(std::move(work_queue_factory)) {}
-
-  // Creates default options to load the TF SavedModel.
-  static tensorflow::tfrt_stub::SavedModel::Options GetDefaultLoadOptions();
 
   // Will be used by `tfrt_loaded_saved_model_`.
   std::unique_ptr<tensorflow::tfrt_stub::Runtime> runtime_;
