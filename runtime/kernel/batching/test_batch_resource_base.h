@@ -34,11 +34,13 @@
 #include "runtime/core/batching/shared_batch_scheduler.h"  // from @xla_serving
 #include "runtime/core/default_allocator.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
+#include "runtime/interpreter/context.h"  // from @xla_serving
 #include "runtime/kernel/batching/batch_resource_base.h"  // from @xla_serving
 #include "runtime/kernel/batching/batch_runner_op.h"  // from @xla_serving
 #include "runtime/kernel/kernel.h"  // from @xla_serving
 #include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
+#include "xla/tsl/platform/criticality.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
 
 namespace xla_serving {
@@ -65,7 +67,20 @@ class TestBatchResourceBase : public BatchResourceBase {
 
   absl::Time propagated_task_deadline() const {
     absl::MutexLock l(mu_);
-    return propagated_task_deadline_;
+    return propagated_run_context_.cancellation_context.deadline;
+  }
+
+  // The run context that the last processed batch ran with.
+  RunContext propagated_run_context() const {
+    absl::MutexLock l(mu_);
+    return propagated_run_context_;
+  }
+
+  // The criticality of the thread context that the last processed batch ran
+  // under.
+  tsl::criticality::Criticality propagated_criticality() const {
+    absl::MutexLock l(mu_);
+    return propagated_criticality_;
   }
 
   absl::StatusOr<const BatchResourceBase::BatchTask&> GetLatestDeadlineTask(
@@ -83,14 +98,13 @@ class TestBatchResourceBase : public BatchResourceBase {
   // Simple function that adds 1 to each element in the input buffer.
   void ProcessFuncBatchImpl(
       const BatchResourceBase::BatchTask& propagated_task,
-      std::vector<int32_t> batch_request_ids,
-      absl::Span<const HostBuffer> inputs,
+      RunContext propagated_run_context, absl::Span<const HostBuffer> inputs,
       std::vector<HostBuffer>* combined_outputs,
       std::function<void(const absl::Status&)> done) const override {
     {
       absl::MutexLock l(mu_);
-      propagated_task_deadline_ =
-          propagated_task.context->run_context.cancellation_context.deadline;
+      propagated_run_context_ = propagated_run_context;
+      propagated_criticality_ = tsl::criticality::GetCriticality();
     }
     for (const auto& input : inputs) {
       if (!allowed_batch_sizes_.empty() ||
@@ -109,7 +123,9 @@ class TestBatchResourceBase : public BatchResourceBase {
   absl::flat_hash_set<int64_t> allowed_batch_sizes_;
   absl::flat_hash_set<int64_t> low_priority_allowed_batch_sizes_;
   mutable absl::Mutex mu_;
-  mutable absl::Time propagated_task_deadline_ ABSL_GUARDED_BY(mu_);
+  mutable RunContext propagated_run_context_ ABSL_GUARDED_BY(mu_);
+  mutable tsl::criticality::Criticality propagated_criticality_
+      ABSL_GUARDED_BY(mu_) = tsl::criticality::Criticality::kCritical;
 };
 
 // Test when a batch function returns an error
@@ -130,8 +146,7 @@ class TestFailedBatchResource : public BatchResourceBase {
  protected:
   void ProcessFuncBatchImpl(
       const BatchResourceBase::BatchTask& propagated_task,
-      std::vector<int32_t> batch_request_ids,
-      absl::Span<const HostBuffer> inputs,
+      RunContext propagated_run_context, absl::Span<const HostBuffer> inputs,
       std::vector<HostBuffer>* combined_outputs,
       std::function<void(const absl::Status&)> done) const override {
     done(failure_status_);
@@ -160,15 +175,14 @@ class TestXlaServingBatchResource : public XlaServingBatchResource {
  protected:
   void ProcessFuncBatchImpl(
       const BatchResourceBase::BatchTask& last_task,
-      std::vector<int32_t> batch_request_ids,
-      absl::Span<const HostBuffer> inputs,
+      RunContext propagated_run_context, absl::Span<const HostBuffer> inputs,
       std::vector<HostBuffer>* combined_outputs,
       std::function<void(const absl::Status&)> done) const override {
     for (const auto& input : inputs) {
       CHECK(allowed_batch_sizes_.contains(input.shape().dims()[0]));
     }
     XlaServingBatchResource::ProcessFuncBatchImpl(
-        last_task, std::move(batch_request_ids), inputs, combined_outputs,
+        last_task, std::move(propagated_run_context), inputs, combined_outputs,
         done);
   }
 
@@ -203,8 +217,7 @@ class TestRaggedBatchResourceBase : public BatchResourceBase {
  protected:
   void ProcessFuncBatchImpl(
       const BatchResourceBase::BatchTask& propagated_task,
-      std::vector<int32_t> batch_request_ids,
-      absl::Span<const HostBuffer> inputs,
+      RunContext propagated_run_context, absl::Span<const HostBuffer> inputs,
       std::vector<HostBuffer>* combined_outputs,
       std::function<void(const absl::Status&)> done) const override {
     CHECK_GE(inputs.size(), 2);
