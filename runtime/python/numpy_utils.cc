@@ -121,14 +121,14 @@ absl::Status GetElementsFromNumpyArray(PyArrayObject* py_array_obj,
   int idx = 0;
   while (PyArray_ITER_NOTDONE(iter.get())) {
     void* iter_data = PyArray_ITER_DATA(iter.get());
-    PyObject* item =
-        PyArray_GETITEM(py_array_obj, static_cast<char*>(iter_data));
+    auto item = Safe_PyObjectPtr(
+        PyArray_GETITEM(py_array_obj, static_cast<char*>(iter_data)));
     if (!item) {
       return absl::InternalError(
           "Failed to get elements out of the ndarray iter.");
     }
     TF_ASSIGN_OR_RETURN(absl::string_view item_str,
-                        GetStringViewFromPyObject(item));
+                        GetStringViewFromPyObject(item.get()));
     flat(idx) = tsl::tstring(item_str);
 
     PyArray_ITER_NEXT(iter.get());
