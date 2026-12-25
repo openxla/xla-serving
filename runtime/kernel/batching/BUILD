@@ -82,7 +82,6 @@ cc_test(
         "@abseil-cpp//absl/types:span",
         "@googletest//:gtest_main",
         "@org_tensorflow//tensorflow/core/common_runtime:request_cost",
-        "@tsl//tsl/platform:context",
         "@tsl//tsl/platform:refcount",
         "@xla//xla/python/ifrt",
         "@xla//xla/tsl/concurrency:future",
