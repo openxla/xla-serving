@@ -14,12 +14,16 @@
 
 #include "runtime/libs/ifrt/stablehlo_loader.h"  // from @xla_serving
 
+#include <algorithm>
 #include <string>
 
+#include "absl/base/no_destructor.h"  // from @abseil-cpp
 #include "absl/log/check.h"  // from @abseil-cpp
 #include "absl/log/log.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
+#include "llvm/include/llvm/Support/ThreadPool.h"  // from @llvm-project
+#include "llvm/include/llvm/Support/Threading.h"  // from @llvm-project
 #include "mlir/include/mlir/Dialect/Arith/IR/Arith.h"  // from @llvm-project
 #include "mlir/include/mlir/Dialect/Func/Extensions/AllExtensions.h"  // from @llvm-project
 #include "mlir/include/mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
@@ -40,6 +44,25 @@
 #include "xla/tsl/platform/statusor.h"  // from @xla
 
 namespace xla_serving {
+namespace {
+
+llvm::DefaultThreadPool& GetSharedStableHloThreadPool() {
+  static absl::NoDestructor<llvm::DefaultThreadPool> thread_pool([] {
+    // Cap worker threads so high-core-count hosts do not over-allocate threads.
+    constexpr unsigned kMaxThreads = 16;
+    const unsigned hw = llvm::hardware_concurrency().compute_thread_count();
+    const unsigned num_threads = std::clamp(hw, 1u, kMaxThreads);
+    return llvm::hardware_concurrency(num_threads);
+  }());
+  return *thread_pool;
+}
+
+}  // namespace
+
+StableHloLoader::StableHloLoader() {
+  context_.setThreadPool(GetSharedStableHloThreadPool());
+}
+
 absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> StableHloLoader::Load(
     absl::string_view stablehlo_str) {
   // Load a superset of dialects; we should check at serialization time that
