@@ -57,11 +57,16 @@ addopts = "--ignore=xla_saved_model/protos --ignore=data --ignore=xla_saved_mode
 tf = [
     'tensorflow>=2.15.0',
     'tf_keras',
+    # TODO: Remove this limit when tensorflow supports numpy 2.6.
+    'numpy < 2.6',
 ]
 
 tokenizers = [
     'keras-hub',
     'transformers',
+    # TODO: Remove this limit when tensorflow supports numpy 2.6.
+    # keras-hub pulls in tensorflow transitively.
+    'numpy < 2.6',
 ]
 
 
@@ -77,6 +82,8 @@ llm = [
     'tensorflow>=2.15.0',
     'tensorflow-text>=2.15.0',
     'tf_keras',
+    # TODO: Remove this limit when tensorflow supports numpy 2.6.
+    'numpy < 2.6',
     'pytest',
 ]
 
@@ -87,6 +94,9 @@ test = [
     # jax 0.12.2 removed.
     'jax < 0.12.2',
     'jaxlib < 0.12.2',
+    # TODO: Remove this limit when tensorflow supports numpy 2.6.
+    # keras-hub pulls in tensorflow transitively in the LLM test job.
+    'numpy < 2.6',
     'chex',
     'flax',
     'grpcio',

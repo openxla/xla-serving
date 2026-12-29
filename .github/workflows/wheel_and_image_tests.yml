@@ -483,7 +483,9 @@ jobs:
             echo "::error::Unexpected wheel_source: ${WHEEL_SOURCE}" >&2
             exit 1
           fi
-          uv pip install "jax[cpu]" flax grpcio
+          # TODO: Remove the jax/jaxlib cap once flax releases a
+          # version compatible with jax 0.12.2.
+          uv pip install "jax[cpu]<0.12.2" "jaxlib<0.12.2" flax grpcio
 
           mkdir -p /tmp/exported_model
           rm -rf /tmp/test_workspace && mkdir -p /tmp/test_workspace
@@ -708,7 +710,9 @@ jobs:
             echo "::error::Unexpected wheel_source: ${WHEEL_SOURCE}" >&2
             exit 1
           fi
-          uv pip install "jax[cuda12]" flax grpcio
+          # TODO: Remove the jax/jaxlib cap once flax releases a
+          # version compatible with jax 0.12.2.
+          uv pip install "jax[cuda12]<0.12.2" "jaxlib<0.12.2" flax grpcio
           python3 -c "import jax; print('JAX devices:', jax.devices()); assert any(d.platform == 'gpu' for d in jax.devices()), 'No GPU device found in JAX!'"
 
           mkdir -p /tmp/exported_model
@@ -871,7 +875,11 @@ jobs:
           export PATH="${VIRTUAL_ENV}/bin:${PATH}"
 
           if [[ "${WHEEL_SOURCE}" == "pypi" ]]; then
-            uv pip install "xla-saved-model[tf]" "jax[tpu]" flax grpcio
+            # TODO: Remove the jax/jaxlib cap once flax releases a
+            # version compatible with jax 0.12.2.
+            # TODO: Remove the numpy cap once tensorflow supports
+            # numpy 2.6.
+            uv pip install "xla-saved-model[tf]" "jax[tpu]<0.12.2" "jaxlib<0.12.2" "numpy<2.6" flax grpcio
             python3 -P -c "import xla_saved_model; print('Testing with PyPI xla_saved_model:', xla_saved_model.__version__)"
           elif [[ "${WHEEL_SOURCE}" == "gcs" ]]; then
             wheel_uri="${GCS_WHEEL_DIR%/}"
@@ -898,7 +906,11 @@ jobs:
               ls -la wheels/
               exit 1
             fi
-            uv pip install "./${pure_wheels[0]}[tf]" "./${data_wheels[0]}" "./${runner_wheels[0]}" "jax[tpu]" flax grpcio
+            # TODO: Remove the jax/jaxlib cap once flax releases a
+            # version compatible with jax 0.12.2.
+            # TODO: Remove the numpy cap once tensorflow supports
+            # numpy 2.6.
+            uv pip install "./${pure_wheels[0]}[tf]" "./${data_wheels[0]}" "./${runner_wheels[0]}" "jax[tpu]<0.12.2" "jaxlib<0.12.2" "numpy<2.6" flax grpcio
           else
             echo "::error::Unexpected wheel_source: ${WHEEL_SOURCE}" >&2
             exit 1
