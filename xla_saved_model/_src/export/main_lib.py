@@ -22,6 +22,8 @@ in XSE's format.
 
 from collections.abc import Callable, Mapping, MutableSequence, Sequence
 import dataclasses
+import importlib
+import sys
 from typing import Any
 
 from absl import logging
@@ -43,8 +45,6 @@ from xla_saved_model._src.export import tensorflow_model
 from xla_saved_model._src.export import warmup
 from xla_saved_model._src.processors import jax_processor
 from xla_saved_model._src.processors import processor
-from xla_saved_model._src.processors import tf_processor
-from xla_saved_model._src.processors.tf_processor import save_tf_functions
 
 try:
   from xla_saved_model._src.processors import composite_processor
@@ -53,6 +53,32 @@ except ImportError:
   composite_processor = None
   CompositeModel = None
 Model = Any
+
+assert __package__
+_SRC_PACKAGE = __package__.rsplit('.', 1)[0]
+_TF_PROCESSOR_MODULE = f'{_SRC_PACKAGE}.processors.tf_processor'
+
+
+def _try_load_tf_processor() -> Any:
+  """Loads the optional TensorFlow processor module if linked."""
+  try:
+    return importlib.import_module(_TF_PROCESSOR_MODULE)
+  except ModuleNotFoundError as exc:
+    if exc.name == _TF_PROCESSOR_MODULE:
+      return None
+    raise
+
+
+def _load_tf_processor() -> Any:
+  """Loads the TensorFlow processor module or raises a clear error."""
+  tf_proc = _try_load_tf_processor()
+  if tf_proc is None:
+    raise ImportError(
+        'Exporting TensorflowModel requires TensorFlow support in '
+        'xla_saved_model (use the full xla_saved_model target/package, '
+        'not xla_saved_model_jax).'
+    )
+  return tf_proc
 
 
 @dataclasses.dataclass
@@ -180,7 +206,7 @@ def _build_orchestration_pipeline_nodes(
         )
       case tensorflow_model.TensorflowModel():
         fn = model.tf_functions[model_call.method_key]
-        processor_inst = tf_processor.TfProcessor(
+        processor_inst = _load_tf_processor().TfProcessor(
             name=processor_name,
             fn=fn,
         )
@@ -317,7 +343,11 @@ def _update_save_bundle_with_pipeline_node(
   if on_persist_fn is not None:
     save_bundle.on_persist_fns.append(on_persist_fn)
 
-  if isinstance(prepared_processor, tf_processor.PreparedTfProcessor):
+  tf_proc = sys.modules.get(_TF_PROCESSOR_MODULE)
+  prepared_tf_type = getattr(tf_proc, 'PreparedTfProcessor', None)
+  if prepared_tf_type is not None and isinstance(
+      prepared_processor, prepared_tf_type
+  ):
     save_bundle.tf_prepared_functions[prepared_processor.name] = (
         prepared_processor.prepared_function
     )
@@ -452,8 +482,11 @@ def _update_save_bundle(
   )
   if cfg.batch_options is not None:
     pipeline_proto.batch_options.CopyFrom(cfg.batch_options)
-    ragged_indices = tf_processor.find_ragged_inputs_indices_if_any(
-        cfg.input_signature
+    tf_proc = _try_load_tf_processor()
+    ragged_indices = (
+        tf_proc.find_ragged_inputs_indices_if_any(cfg.input_signature)
+        if tf_proc is not None
+        else []
     )
     if ragged_indices:
       for val_idx, split_idx in ragged_indices:
@@ -577,7 +610,7 @@ def save(
         else:
           trackable_resources.append(model_inst.trackable_resources)
 
-    tf_supplemental = save_tf_functions(
+    tf_supplemental = _load_tf_processor().save_tf_functions(
         export_path,
         save_bundle.tf_prepared_functions,
         trackable_resources=trackable_resources,
