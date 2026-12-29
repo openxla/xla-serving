@@ -63,6 +63,7 @@ jobs:
       - name: Build xla_serving_data, xla_serving_data_test and xla_saved_model_runner wheels
         run: |
           bazel --nosystem_rc build -c opt \
+            --linkopt=-Wl,--strip-all \
             //data:xla_serving_data \
             //data:xla_serving_data_test \
             //runtime/python:xla_saved_model_runner \

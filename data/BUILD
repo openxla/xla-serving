@@ -24,8 +24,6 @@ package_group(
     name = "default_package_visibility",
     includes = [
     ],
-    packages = [
-    ],
 )
 
 package_group(

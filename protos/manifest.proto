@@ -30,7 +30,6 @@ message Manifest {
   repeated string frequent_paths = 4;
 }
 
-// Copied from /third_party/australis/google/ifrt/ifrt_australis.proto.
 // Represents a mapping between device ids and coords. This allows consistently
 // mapping between incompatible id spaces by aligning the coords.
 message DeviceAssignmentByCoords {
@@ -88,7 +87,7 @@ message PolymorphicFunction {
 enum LoaderType {
   // The default loader, which loads the data from an Orbax checkpoint.
   LOADER_TYPE_DEFAULT = 0;
-  LEMMING_LOADER = 1;
+  reserved 1;
 }
 
 message ExternalValue {
