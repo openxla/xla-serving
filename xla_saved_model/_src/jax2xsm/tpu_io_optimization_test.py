@@ -28,6 +28,7 @@ from jax.experimental import mesh_utils
 import jax.numpy as jnp
 import numpy as np
 
+from xla_saved_model._src.core import shlo_type
 from xla_saved_model._src.jax2xsm import tpu_io_optimization
 
 if "--xla_force_host_platform_device_count" not in os.environ.get(
@@ -37,6 +38,8 @@ if "--xla_force_host_platform_device_count" not in os.environ.get(
       f"{os.environ.get('XLA_FLAGS', '')} "
       "--xla_force_host_platform_device_count=8"
   ).strip()
+
+_NHWC_PERM = tpu_io_optimization.NHWC_TO_NCHW_PERM
 
 
 def _mesh_sharding(
@@ -63,6 +66,7 @@ def _build_plan(
     num_input_aliased_output: int = 0,
     enable_input_r1: bool = True,
     enable_output_r1: bool = True,
+    max_transpose_channels: int = 0,
 ) -> tpu_io_optimization.TpuIoOptimizationPlan | None:
   """Builds a `TpuIoOptimizationPlan` directly from `fn`."""
   if num_weight_leaves is None:
@@ -79,6 +83,7 @@ def _build_plan(
       num_input_aliased_output=num_input_aliased_output,
       enable_input_r1_optimization=enable_input_r1,
       enable_output_r1_optimization=enable_output_r1,
+      max_transpose_channels=max_transpose_channels,
   )
 
 
@@ -912,6 +917,150 @@ class TpuIoOptimizationPlanTest(parameterized.TestCase):
         plan.wrapped_fn.lower(*plan.args_spec).as_text(),
     )
     self.assertTrue(wrapped_params["keep_unused"])
+
+  @parameterized.named_parameters(
+      ("f32_nhwc", (2, 3, 5, 2), jnp.float32, (2, 2, 3, 5), True),
+      ("max_channels_boundary", (2, 3, 5, 3), jnp.float32, (2, 3, 3, 5), True),
+      ("bf16_nhwc", (2, 3, 5, 2), jnp.bfloat16, (2, 2, 3, 5), True),
+      ("i8_nhwc", (2, 3, 5, 2), jnp.int8, (2, 2, 3, 5), True),
+      ("i32_nhwc", (2, 3, 5, 2), jnp.int32, (2, 2, 3, 5), True),
+      ("zero_channels_skipped", (2, 3, 5, 0), jnp.float32, (2, 3, 5, 0), False),
+      ("wide_channels_skipped", (2, 3, 5, 5), jnp.float32, (2, 3, 5, 5), False),
+      ("c_ge_width_skipped", (2, 5, 2, 2), jnp.float32, (2, 5, 2, 2), False),
+      ("bool_4d_skipped", (2, 3, 5, 2), jnp.bool_, (2, 3, 5, 2), False),
+      ("rank_3_skipped", (2, 3, 2), jnp.float32, (2, 3, 2), False),
+  )
+  def test_nhwc_transpose_eligibility(
+      self,
+      shape: tuple[int, ...],
+      dtype: Any,
+      expected_shape: tuple[int, ...],
+      expected_transposed: bool,
+  ):
+    inputs_spec = {
+        "anchor": jax.ShapeDtypeStruct((2, 3, 5, 2), jnp.float32),
+        "target": jax.ShapeDtypeStruct(shape, dtype),
+    }
+    plan = _build_plan(
+        lambda params, inp: (inp["anchor"] + params["w"], inp["target"]),
+        ({"w": jax.ShapeDtypeStruct((2,), jnp.float32)}, inputs_spec),
+        enable_input_r1=False,
+        enable_output_r1=False,
+        max_transpose_channels=3,
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1]["target"].shape, expected_shape)
+    self.assertEqual(
+        2 in plan.transposed_input_leaf_indices, expected_transposed
+    )
+
+  @parameterized.named_parameters(
+      ("nchw_only", False, False),
+      ("nchw_and_in_r1", True, False),
+      ("nchw_and_in_out_r1", True, True),
+  )
+  def test_nhwc_wrapped_fn_numerical_equivalence(
+      self, enable_input_r1: bool, enable_output_r1: bool
+  ):
+    def apply_fn(params, img):
+      return jnp.einsum("nhwc,hwo->nhwo", img, params["kernel"])
+
+    params = {
+        "kernel": jnp.arange(60, dtype=jnp.float32).reshape((3, 5, 4)) * 0.1
+    }
+    img = jnp.arange(60, dtype=jnp.float32).reshape((2, 3, 5, 2)) - 5.0
+    plan = _build_plan(
+        apply_fn,
+        (params, img),
+        enable_input_r1=enable_input_r1,
+        enable_output_r1=enable_output_r1,
+        max_transpose_channels=3,
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.transposed_input_leaf_indices, frozenset({1}))
+    phys_img = jnp.transpose(img, _NHWC_PERM)
+    if enable_input_r1:
+      phys_img = phys_img.reshape((-1,))
+    raw_out = plan.wrapped_fn(params, phys_img)
+    expected = apply_fn(params, img)
+    actual = raw_out.reshape(expected.shape) if enable_output_r1 else raw_out
+    np.testing.assert_allclose(actual, expected, rtol=1e-5)
+
+  def test_nhwc_only_sharding_permutes_partition_spec(self):
+    mesh = jax_sharding.Mesh(
+        np.array(jax.devices()[:2]).reshape((2, 1)), ("b", "c")
+    )
+    short_sharding = jax_sharding.NamedSharding(
+        mesh, jax_sharding.PartitionSpec("b")
+    )
+    perm_sharding = jax_sharding.NamedSharding(
+        mesh, jax_sharding.PartitionSpec("b", None, None, "c")
+    )
+    weight_sharding = jax_sharding.NamedSharding(
+        mesh, jax_sharding.PartitionSpec()
+    )
+    jitted_fn = jax.jit(
+        lambda params, inp: (inp["perm"] + inp["short"]) * params["w"],
+        in_shardings=(
+            {"w": weight_sharding},
+            {"perm": perm_sharding, "short": short_sharding},
+        ),
+        out_shardings=short_sharding,
+    )
+    plan = _build_plan(
+        jitted_fn,
+        (
+            {"w": jax.ShapeDtypeStruct((2,), jnp.float32)},
+            {
+                "perm": jax.ShapeDtypeStruct(
+                    (4, 3, 5, 2), jnp.float32, sharding=perm_sharding
+                ),
+                "short": jax.ShapeDtypeStruct(
+                    (4, 3, 5, 2), jnp.float32, sharding=short_sharding
+                ),
+            },
+        ),
+        enable_input_r1=False,
+        enable_output_r1=False,
+        max_transpose_channels=3,
+    )
+    self.assertIsNotNone(plan)
+    assert plan is not None
+    self.assertEqual(plan.args_spec[1]["perm"].shape, (4, 2, 3, 5))
+    self.assertEqual(
+        plan.args_spec[1]["perm"].sharding.spec,
+        jax_sharding.PartitionSpec("b", "c", None, None),
+    )
+    self.assertEqual(
+        plan.args_spec[1]["short"].sharding.spec,
+        jax_sharding.PartitionSpec("b", None, None, None),
+    )
+    self.assertEqual(plan.transposed_input_leaf_indices, frozenset({1, 2}))
+
+  def test_apply_host_transpose_to_full_input_sig(self):
+    sig = (
+        {
+            "w": shlo_type.ShloTensorSpec(
+                shape=[2], dtype=shlo_type.ShloDType.f32
+            )
+        },
+        shlo_type.ShloTensorSpec(
+            shape=[4, 2, 3, 5], dtype=shlo_type.ShloDType.f32
+        ),
+    )
+    self.assertIs(
+        tpu_io_optimization.apply_host_transpose_to_full_input_sig(
+            sig, frozenset()
+        ),
+        sig,
+    )
+    updated = tpu_io_optimization.apply_host_transpose_to_full_input_sig(
+        sig, frozenset({1})
+    )
+    self.assertIsNone(updated[0]["w"].host_transpose)
+    self.assertEqual(updated[1].host_transpose, _NHWC_PERM)
 
 
 if __name__ == "__main__":
