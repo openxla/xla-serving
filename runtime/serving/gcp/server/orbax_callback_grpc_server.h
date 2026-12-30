@@ -24,6 +24,7 @@
 #include "absl/base/nullability.h"  // from @abseil-cpp
 #include "absl/base/thread_annotations.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_map.h"  // from @abseil-cpp
+#include "absl/container/flat_hash_set.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/statusor.h"  // from @abseil-cpp
 #include "absl/strings/string_view.h"  // from @abseil-cpp
@@ -140,7 +141,7 @@ class OrbaxCallbackGrpcServer final
   // `ModelConfig` proto is unchanged (normalizing omitted `version` to the
   // currently serving version) are reused without reloading. Pass 1 loads,
   // optionally warms up, and immediately swaps each added or updated model
-  // outside `models_mutex_` (dropping the retired `ModelEntry` off-lock to
+  // off the serving lock (dropping the retired `ModelEntry` off-lock to
   // target best-effort N + 1 accelerator memory residency). When `version` is
   // explicitly specified, updating an existing model's config requires a new
   // version distinct from the currently serving version; when `version` is
@@ -148,8 +149,7 @@ class OrbaxCallbackGrpcServer final
   // removed models only after Pass 1 succeeds. On a Pass 1 failure,
   // already-swapped models remain live on their new versions while failed and
   // removed models stay on their existing versions for automatic retry.
-  absl::Status ReloadConfig(const ModelServerConfig& config)
-      ABSL_LOCKS_EXCLUDED(reload_mutex_, models_mutex_);
+  absl::Status ReloadConfig(const ModelServerConfig& config);
   // Handles the GetModelMetadata RPC.
   grpc::ServerUnaryReactor* GetModelMetadata(
       grpc::CallbackServerContext* context,
@@ -166,6 +166,70 @@ class OrbaxCallbackGrpcServer final
   using ModelMap =
       absl::flat_hash_map<std::string, std::shared_ptr<ModelEntry>>;
   static constexpr int kThreadPoolNumThreads = 16;
+
+  // Encapsulates the live model map, its two-lock concurrency contract, and
+  // off-thread `ModelEntry` teardown.
+  //
+  // Serving RPCs call `Lookup()` which acquires only `models_mutex_` briefly
+  // (~20-50 ns). All post-construction mutations (`Swap`, `EraseExcept`) and
+  // reload snapshots (`Snapshot`) statically require holding `reload_mutex_` so
+  // at most one reload runs at a time and snapshots remain valid across
+  // off-lock model loading and warmup.
+  class ModelRegistry final {
+   public:
+    struct SnapshotEntry {
+      ModelConfig requested_config;
+      int64_t serving_version = 0;
+    };
+
+    explicit ModelRegistry(
+        absl::flat_hash_map<std::string, std::unique_ptr<ModelEntry>>
+            initial_models);
+
+    ModelRegistry(const ModelRegistry&) = delete;
+    ModelRegistry& operator=(const ModelRegistry&) = delete;
+
+    // Serving path lookup: acquires only `models_mutex_` briefly and never
+    // touches `reload_mutex_`. Returns `nullptr` if not found (or if
+    // `requested_name` is empty and multiple models are loaded).
+    absl_nullable std::shared_ptr<ModelEntry> Lookup(
+        absl::string_view requested_name)
+        ABSL_LOCKS_EXCLUDED(reload_mutex_, models_mutex_);
+
+    // Wraps `entry` with a custom deleter that posts deletion onto
+    // `model_cleanup_thread_pool_` so retired models are never destroyed inline
+    // on `SharedBatchScheduler` worker threads.
+    absl_nonnull std::shared_ptr<ModelEntry> MakeModelEntry(
+        absl_nonnull std::unique_ptr<ModelEntry> entry);
+
+    absl::Mutex& reload_mutex() ABSL_LOCK_RETURNED(reload_mutex_) {
+      return reload_mutex_;
+    }
+
+    absl::flat_hash_map<std::string, SnapshotEntry> Snapshot()
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(reload_mutex_)
+        ABSL_LOCKS_EXCLUDED(models_mutex_);
+
+    void Swap(absl_nonnull std::shared_ptr<ModelEntry> entry)
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(reload_mutex_)
+        ABSL_LOCKS_EXCLUDED(models_mutex_);
+
+    void EraseExcept(
+        const absl::flat_hash_set<absl::string_view>& desired_names)
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(reload_mutex_)
+        ABSL_LOCKS_EXCLUDED(models_mutex_);
+
+   private:
+    // Lock ordering: whenever both locks are acquired, `reload_mutex_` must be
+    // acquired before `models_mutex_` (never the reverse).
+    absl::Mutex reload_mutex_;
+    absl::Mutex models_mutex_;
+    // Declared immediately before `models_` so `~ModelRegistry` destroys
+    // `models_` first, then joins the cleanup thread to drain all deferred
+    // `ModelEntry` deletions.
+    std::unique_ptr<tsl::thread::ThreadPool> model_cleanup_thread_pool_;
+    ModelMap models_ ABSL_GUARDED_BY(models_mutex_);
+  };
 
   // All entries in `models` must be non-null.
   OrbaxCallbackGrpcServer(
@@ -186,8 +250,8 @@ class OrbaxCallbackGrpcServer final
   // pool; that is safe because it does not use the pool once all executions
   // have finished.
   std::shared_ptr<xla::ifrt::Client> client_;
-  // Declared after `client_` and before `models_` so interpreters stop using
-  // `host_allocator_` before it is destroyed, and `host_allocator_` is
+  // Declared after `client_` and before `model_registry_` so interpreters stop
+  // using `host_allocator_` before it is destroyed, and `host_allocator_` is
   // destroyed while `client_` is still alive.
   std::unique_ptr<xla_serving::Allocator> host_allocator_;
   std::unique_ptr<tsl::thread::ThreadPool> execute_worker_thread_pool_;
@@ -195,30 +259,12 @@ class OrbaxCallbackGrpcServer final
   std::unique_ptr<tsl::thread::ThreadPool> checkpoint_loader_thread_pool_;
   OrbaxCallbackGrpcServerOptions options_;
   std::string orbax_platform_;
-  // Serializes `ReloadConfig()` calls so at most one config reload runs at a
-  // time across off-lock model loading and warmup. `Predict()` and
-  // `GetModelMetadata()` never touch `reload_mutex_`.
-  // Lock ordering: whenever both locks are acquired, `reload_mutex_` must be
-  // acquired before `models_mutex_` (never the reverse).
-  absl::Mutex reload_mutex_;
-  // Exclusive mutex guarding `models_`. Critical sections are brief (~20-100
-  // ns): serving RPCs (`Predict`, `GetModelMetadata`) acquire it solely to copy
-  // `std::shared_ptr<ModelEntry>` (never held during inference, loading, or
-  // warmup), and `ReloadConfig()` acquires it briefly to snapshot metadata and
-  // perform per-model swaps or Pass 2 removals.
-  absl::Mutex models_mutex_;
-  // Declared immediately before `models_` so `~OrbaxCallbackGrpcServer`
-  // destroys `models_` first, then joins the cleanup thread to drain all
-  // deferred `ModelEntry` deletions before tearing down the worker pools,
-  // `host_allocator_`, and `client_`.
-  std::unique_ptr<tsl::thread::ThreadPool> model_cleanup_thread_pool_;
-  ModelMap models_ ABSL_GUARDED_BY(models_mutex_);
+  // Declared last so `~OrbaxCallbackGrpcServer` destroys `model_registry_`
+  // first (draining all deferred `ModelEntry` deletions on the cleanup thread)
+  // before tearing down the worker pools, `host_allocator_`, and `client_`.
+  ModelRegistry model_registry_;
 
-  absl_nonnull std::shared_ptr<ModelEntry> MakeModelEntry(
-      absl_nonnull std::unique_ptr<ModelEntry> entry);
-
-  absl::Status ReloadConfigInternal(const ModelServerConfig& config)
-      ABSL_LOCKS_EXCLUDED(reload_mutex_, models_mutex_);
+  absl::Status ReloadConfigInternal(const ModelServerConfig& config);
 
   absl::StatusOr<std::shared_ptr<ModelEntry>> LoadModel(
       const ModelConfig& model_config, int64_t model_version);
