@@ -854,6 +854,10 @@ absl::StatusOr<ModelIoMetadata> ModelIoMetadata::CreateFromStableHlo(
     }
   }
 
+  TF_ASSIGN_OR_RETURN(
+      std::vector<std::optional<int64_t>> user_input_upper_bounds,
+      GetUserInputUpperBounds(stablehlo, num_weights, num_user_inputs));
+
   return ModelIoMetadata{
       .weight_specs = std::move(weight_specs),
       .output_specs = stablehlo.specs()[0].outputs,
@@ -862,6 +866,7 @@ absl::StatusOr<ModelIoMetadata> ModelIoMetadata::CreateFromStableHlo(
       // TODO: Set has_streaming based on AOT executable metadata
       // when AOT + streaming execution is formally supported.
       .has_streaming = false,
+      .user_input_upper_bounds = std::move(user_input_upper_bounds),
   };
 }
 

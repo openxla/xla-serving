@@ -14,7 +14,10 @@
 
 #include "runtime/core/stablehlo.h"  // from @xla_serving
 
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -65,6 +68,30 @@ absl::StatusOr<StableHlo::Spec> BuildSpec(
   };
 }
 
+// Returns the upper bound of user input `input_idx` in the shape bucket that
+// `arg_spec` is from: the size of its leading dimension if that dimension is
+// marked as an upper bound, and `std::nullopt` otherwise. The size must be
+// known.
+absl::StatusOr<std::optional<int64_t>> GetUpperBound(const ArgSpec& arg_spec,
+                                                     int input_idx) {
+  if (!arg_spec.leading_dim_is_upper_bound) {
+    return std::nullopt;
+  }
+  if (arg_spec.shape.empty() || !arg_spec.shape[0].has_value()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "User input #", input_idx,
+        " is marked as an upper-bound input, but it has no leading dimension "
+        "of a known size: ",
+        arg_spec.DebugString()));
+  }
+  return arg_spec.shape[0];
+}
+
+// Returns `upper_bound` as text for an error message.
+std::string UpperBoundToString(std::optional<int64_t> upper_bound) {
+  return upper_bound.has_value() ? absl::StrCat(*upper_bound) : "none";
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<StableHlo>> StableHlo::Create(
@@ -89,6 +116,36 @@ absl::StatusOr<std::unique_ptr<StableHlo>> StableHlo::Create(
         "`specs` should have at least one element");
   }
   return absl::WrapUnique(new StableHlo(std::move(specs)));
+}
+
+absl::StatusOr<std::vector<std::optional<int64_t>>> GetUserInputUpperBounds(
+    const StableHlo& stablehlo, int num_weights, int num_user_inputs) {
+  // TODO: Support shape buckets with different upper bounds.
+  // Until then, an input must have the same upper bound in every bucket:
+  // `upper_bounds` holds the upper bounds of bucket 0, and the other buckets
+  // are only compared with them.
+  std::vector<std::optional<int64_t>> upper_bounds;
+  upper_bounds.reserve(num_user_inputs);
+  for (int bucket = 0; bucket < stablehlo.specs().size(); ++bucket) {
+    const StableHlo::Spec& spec = stablehlo.specs()[bucket];
+    for (int i = 0; i < num_user_inputs; ++i) {
+      TF_ASSIGN_OR_RETURN(std::optional<int64_t> upper_bound,
+                          GetUpperBound(spec.inputs[num_weights + i], i));
+      if (bucket == 0) {
+        upper_bounds.push_back(upper_bound);
+        continue;
+      }
+      if (upper_bound != upper_bounds[i]) {
+        return absl::UnimplementedError(absl::StrCat(
+            "User input #", i,
+            " has different upper bounds in different shape buckets, which is "
+            "not supported yet: ",
+            UpperBoundToString(upper_bounds[i]), " in bucket #0 and ",
+            UpperBoundToString(upper_bound), " in bucket #", bucket));
+      }
+    }
+  }
+  return upper_bounds;
 }
 
 }  // namespace xla_serving
