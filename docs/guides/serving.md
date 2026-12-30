@@ -124,10 +124,12 @@ model_config_list {
   configs {
     name: "classifier"
     base_path: "/models/classifier"
+    version: 1  # optional non-negative version (defaults to 0)
   }
   configs {
     name: "ranker"
     base_path: "/models/ranker"
+    version: 1
   }
 }
 ```
@@ -146,6 +148,64 @@ docker run \
 All models in the config share the server's IFRT device client and execution
 thread pools. Clients select which model to call via `model_spec.name` in
 `PredictRequest`.
+
+### Dynamic model reload
+
+To add, update, or remove served models without restarting the server, pass
+`--model_config_file_poll_wait_seconds` alongside `--model_config_file`:
+
+```bash
+docker run \
+  --net=host \
+  --mount type=bind,src=/tmp/models,dst=/models,readonly \
+  us-docker.pkg.dev/xla-serving-engine/xla-serving/cpu-jax-only:latest \
+  --model_config_file=/models/models.txtpb \
+  --model_config_file_poll_wait_seconds=30 \
+  --warmup_server=true \
+  --orbax_grpc_server_platform=cpu \
+  --port=8500 \
+  --use_insecure_grpc_credentials=true
+```
+
+When `--model_config_file_poll_wait_seconds` is positive, a background thread
+polls the config file at that interval and reloads whenever its contents change:
+
+- **Diff-based reuse and optional versioning:** Models whose full `ModelConfig`
+  is unchanged (normalizing omitted `version` to the currently serving version)
+  are kept without reloading. When `version` is set, updating a model's config
+  requires a new version distinct from the currently serving version, and
+  bumping `version` alone reloads updated files at the same `base_path`. When
+  `version` is omitted, config updates auto-increment the version automatically.
+- **Zero-downtime per-model swap:** Each added or updated model is loaded (and
+  warmed up when `--warmup_server=true`) outside the serving lock and swapped in
+  immediately so its retired weights can drain and free asynchronously before
+  subsequent models load (targeting best-effort N + 1 accelerator memory
+  residency). Removed models are erased only after additions and updates
+  succeed. In-flight `Predict` and `GetModelMetadata` RPCs complete on the
+  previous model instance, and retired models are destroyed off the serving
+  threads once their last in-flight request finishes.
+- **Fault-tolerant partial progress and automatic retry:** File read, textproto
+  parse, validation, load, or warmup errors are logged without crashing; already
+  swapped models stay live while failed or removed models remain on their
+  previous versions, and subsequent polls retry automatically once the issue
+  resolves.
+
+Production recommendations:
+
+- **Enable `--warmup_server=true`:** With warmup enabled, reloaded models finish
+  XLA compilation and asynchronous checkpoint loading before serving traffic,
+  and a missing or corrupt checkpoint rolls back cleanly to the previous model.
+  When `--warmup_server=false`, checkpoint weights continue loading
+  asynchronously and deferred load errors surface on the first `Predict` call.
+- **Update local config files atomically:** Write the new config to a temporary
+  file and `rename` it into place so a poll does not read a partially written
+  file.
+- **Plan accelerator memory headroom:** Reload uses a load-before-unload
+  strategy for zero downtime, so updated model weights briefly coexist with the
+  previous version in device memory until in-flight requests drain.
+- **Monitor reload metrics:** The server exports
+  `/xla_serving/external/model_reload_count` and
+  `/xla_serving/external/model_reload_latencies` (broken down by status).
 
 ### TLS and mTLS
 
@@ -166,9 +226,10 @@ server key and certificate chain:
 | `--model_name` | `""` | Name of the single model to serve (paired with `--model_path`). |
 | `--model_path` | `""` | Path to the exported bundle directory. |
 | `--model_config_file` | `""` | Path to a `ModelServerConfig` textproto for serving one or more models. Mutually exclusive with `--model_name`/`--model_path`. |
+| `--model_config_file_poll_wait_seconds` | `0` (disabled) | Interval in seconds to poll `--model_config_file` for dynamic model reloads. Must be non-negative and requires `--model_config_file`. |
 | `--orbax_grpc_server_platform` | `""` | Target hardware platform: `cpu`, `cuda`, `rocm`, or `tpu`. |
 | `--target_topology_label` | `""` | Label selecting which AOT executables to load from the manifest, matching `xsm-cli recompile --target-topology-label`. Required for bundles containing AOT executables; ignored for JIT-only bundles. Applies to every model when `--model_config_file` is used. |
-| `--warmup_server` | `false` | Replay `assets.extra/xla_serving_warmup_requests` before opening the gRPC port. Fails startup if the file is missing. |
+| `--warmup_server` | `false` | Replay `assets.extra/xla_serving_warmup_requests` before opening the gRPC port and before swapping in dynamically reloaded models. Fails startup (or skips swapping the failing model on reload) if the file is missing. |
 | `--use_insecure_grpc_credentials` | `false` | Use plaintext gRPC without TLS (development/local use only). |
 | `--server_private_key_path` | `""` | Path to PEM-encoded server private key for TLS. |
 | `--server_cert_chain_path` | `""` | Path to PEM-encoded server certificate chain for TLS. |

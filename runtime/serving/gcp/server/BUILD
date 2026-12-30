@@ -16,12 +16,15 @@ config_setting(
 )
 
 XLA_SERVING_MAIN_COMMON_DEPS = [
+    ":model_config_poller",
     "@abseil-cpp//absl/flags:flag",
     "@abseil-cpp//absl/flags:parse",
     "@abseil-cpp//absl/log",
     "@abseil-cpp//absl/log:check",
+    "@abseil-cpp//absl/status",
     "@abseil-cpp//absl/status:statusor",
     "@abseil-cpp//absl/strings",
+    "@abseil-cpp//absl/time",
     "@grpc//:grpc++",
     "@grpc//:grpc++_reflection",
     "@xla_serving//protos/grpc:model_server_config_cc_proto",
@@ -307,6 +310,26 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "model_config_poller",
+    srcs = ["model_config_poller.cc"],
+    hdrs = ["model_config_poller.h"],
+    deps = [
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/functional:any_invocable",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@com_google_protobuf//:protobuf",
+        "@xla//xla/tsl/platform:env",
+        "@xla_serving//protos/grpc:model_server_config_cc_proto",
+    ],
+)
+
 XLA_SERVING_CALLBACK_GRPC_SERVER_JAX_DEPS = [
     ":flags",
     ":grpc_status_utils",
@@ -529,9 +552,12 @@ XLA_SERVING_MAIN_TEST_COMMON_DEPS = [
     "//devtools/build/runtime:get_runfiles_dir",
     "//net/util:ports",
     "//testing/base/public:gunit_main",
+    "@abseil-cpp//absl/cleanup",
     "@abseil-cpp//absl/flags:flag",
     "@abseil-cpp//absl/log",
+    "@abseil-cpp//absl/log:check",
     "@abseil-cpp//absl/strings",
+    "@abseil-cpp//absl/synchronization",
     "@abseil-cpp//absl/time",
     "@grpc//:grpc++",
     "@grpc//:grpc_security_base",
