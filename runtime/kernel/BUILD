@@ -153,10 +153,7 @@ cc_library(
 cc_library(
     name = "aot_stablehlo_runner_registration",
     srcs = ["aot_stablehlo_runner_registration.cc"],
-    visibility = [
-        ":kernel_internal",
-        ":kernel_users",
-    ],
+    visibility = [":kernel_users"],
     deps = [
         ":kernel_builder_context",
         ":stablehlo_runner_op",
@@ -176,10 +173,7 @@ cc_library(
 cc_library(
     name = "jit_stablehlo_runner_registration",
     srcs = ["jit_stablehlo_runner_registration.cc"],
-    visibility = [
-        ":kernel_internal",
-        ":kernel_users",
-    ],
+    visibility = [":kernel_users"],
     deps = [
         ":kernel_builder_context",
         ":stablehlo_runner_op",
