@@ -25,7 +25,7 @@ namespace xla_serving {
 
 class StableHloLoader {
  public:
-  StableHloLoader() = default;
+  StableHloLoader();
 
   absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> Load(
       absl::string_view stablehlo_str);
@@ -33,9 +33,9 @@ class StableHloLoader {
       absl::string_view mlir_path);
 
  private:
-  // TODO: Pass in thread pool to avoid creating a new pool on
-  // demand.
-  mlir::MLIRContext context_{mlir::MLIRContext::Threading::ENABLED};
+  // Threading is enabled in the constructor using a shared process-wide thread
+  // pool to avoid spawning one llvm-worker pool per loaded module.
+  mlir::MLIRContext context_{mlir::MLIRContext::Threading::DISABLED};
 };
 
 }  // namespace xla_serving
