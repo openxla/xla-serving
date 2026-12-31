@@ -50,8 +50,8 @@ class Kernel {
 
   struct ExecuteMetadata {
     absl::string_view model_name;
-    int64_t model_version;
-    uint64_t trace_id;
+    int64_t model_version = 0;
+    uint64_t trace_id = 0;
   };
 
   // The context of the kernel execution. The kernel is expected to take the
