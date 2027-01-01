@@ -1080,7 +1080,7 @@ class UpdateTest(absltest.TestCase):
         update.update(
             model_base_dir=model_dir,
             platform='tpu',
-            xla_flags='--xla_tpu_enable_experimental_fusion_cost_model=true',
+            xla_flags='--xla_jf_conv_reshape_fusion=true',
         )
 
     # Non-GPU flag passed to GPU platform
