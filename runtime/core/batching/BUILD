@@ -184,6 +184,7 @@ cc_test(
     defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_TESTING_MACROS"],
     deps = [
         ":batch_scheduler",
+        ":batch_stats",
         ":fake_clock_env",
         ":fifo_queue",
         ":input_split_metadata",
@@ -194,10 +195,9 @@ cc_test(
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
         "@googletest//:gtest_main",
-        "@xla//xla/tsl/lib/core:status_test_util",
         "@xla//xla/tsl/platform:criticality",
         "@xla//xla/tsl/platform:env",
-        "@xla//xla/tsl/platform:status",
+        "@xla_serving//runtime/kernel/batching:batch_options_utils",
     ],
 )
 

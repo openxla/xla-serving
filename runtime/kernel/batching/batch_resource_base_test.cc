@@ -580,6 +580,90 @@ TEST_F(BatchResourceBaseTest, BatchingWithBatchDownPaddingPolicyTrimmed) {
   EXPECT_EQ(padding_sizes_histogram_size_1.sum(), 0);
 }
 
+TEST_F(BatchResourceBaseTest,
+       BatchingWithBatchDownPaddingPolicySplitsTaskRecursively) {
+  std::shared_ptr<SharedBatchScheduler<BatchResourceBase::BatchTask>> batcher;
+  TF_ASSERT_OK(SharedBatchScheduler<BatchResourceBase::BatchTask>::Create(
+      GetDefaultBatcherOptions(), &batcher));
+  std::vector<int32_t> allowed_batch_sizes = {1, 2, 4, 8, 16};
+  BatchResourceBase::BatcherT::QueueOptions queue_options =
+      TestBatchResourceBase::GetBatcherQueueOptions(
+          /*num_batch_threads=*/2, /*max_batch_size=*/16,
+          /*batch_timeout_micros=*/
+          absl::ToInt64Microseconds(absl::Milliseconds(10)),
+          /*max_enqueued_batches=*/4, allowed_batch_sizes,
+          /*enable_large_batch_splitting=*/true,
+          /*disable_padding=*/false, /*pad_variable_length_inputs=*/false,
+          kBatchDownPolicy,
+          /*low_priority_max_batch_size=*/0,
+          /*low_priority_batch_timeout_micros=*/0,
+          /*low_priority_max_enqueued_batches=*/0,
+          /*low_priority_allowed_batch_sizes=*/{},
+          MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
+          PriorityBatchingPolicy::kStrictFifo,
+          /*priority_aware_batching_options=*/{}, thread_pool_.get(),
+          allocator_);
+  tsl::core::RefCountPtr<BatchResourceBase> batch_resource(
+      new TestBatchResourceBase(batcher, queue_options, allowed_batch_sizes,
+                                /*low_priority_allowed_batch_sizes=*/{},
+                                thread_pool_.get()));
+
+  std::vector<int32_t> input_data(13 * 4);
+  std::iota(input_data.begin(), input_data.end(), 0);
+  std::vector<Value> inputs;
+  inputs.push_back(
+      Value(AsHostBuffer<int32_t>(input_data, xla::ifrt::Shape({13, 4}))));
+  Kernel::ExecuteContext context = {
+      .metadata = {.model_name = kModelName, .model_version = kModelVersion},
+      .inputs = inputs,
+  };
+
+  auto create_batch_task_fn = []() {
+    return std::make_unique<BatchResourceBase::BatchTask>();
+  };
+  auto [promise, future] = tsl::MakePromise<>();
+  ASSERT_OK(batch_resource->RegisterInput(
+      /*guid=*/0, &context, /*num_outputs=*/1, "batch_queue",
+      create_batch_task_fn,
+      [promise = std::move(promise)](absl::Status status) mutable {
+        promise.Set(status);
+      }));
+
+  TF_ASSERT_OK(future.Await());
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::vector<HostBuffer> outputs,
+      internal::UnpackFromValues<HostBuffer>(std::move(context.outputs)));
+  ASSERT_EQ(outputs.size(), 1);
+  std::vector<int32_t> expected_output_data(13 * 4);
+  std::iota(expected_output_data.begin(), expected_output_data.end(), 1);
+  EXPECT_THAT(outputs[0], HostBufferEq(AsHostBuffer<int32_t>(
+                              expected_output_data, xla::ifrt::Shape({13, 4}))));
+
+  // A 13-item task trims 13 -> 8 + 5, then recursively trims 5 -> 4 + 1,
+  // running batches of size 8, 4, and 1 with zero padding.
+  EXPECT_EQ(executed_batch_size_reader_->Delta(
+                kModelName, absl::StrCat(kModelVersion), "8"),
+            1);
+  EXPECT_EQ(executed_batch_size_reader_->Delta(
+                kModelName, absl::StrCat(kModelVersion), "4"),
+            1);
+  EXPECT_EQ(executed_batch_size_reader_->Delta(
+                kModelName, absl::StrCat(kModelVersion), "1"),
+            1);
+  EXPECT_EQ(padding_sizes_reader_
+                ->Delta(kModelName, absl::StrCat(kModelVersion), "8")
+                .sum(),
+            0);
+  EXPECT_EQ(padding_sizes_reader_
+                ->Delta(kModelName, absl::StrCat(kModelVersion), "4")
+                .sum(),
+            0);
+  EXPECT_EQ(padding_sizes_reader_
+                ->Delta(kModelName, absl::StrCat(kModelVersion), "1")
+                .sum(),
+            0);
+}
+
 TEST_F(BatchResourceBaseTest, BatchingWithBatchDownPaddingPolicyNotTrimmed) {
   std::shared_ptr<SharedBatchScheduler<BatchResourceBase::BatchTask>> batcher;
   TF_ASSERT_OK(SharedBatchScheduler<BatchResourceBase::BatchTask>::Create(
@@ -1723,6 +1807,37 @@ TEST(SplitInputTaskTest, SubtaskFailurePropagatesError) {
                        ::testing::HasSubstr("Subtask is failed.")));
   // Verify concatenation was skipped and outputs are empty.
   EXPECT_TRUE(context.outputs.empty());
+}
+
+TEST(SplitInputTaskTest, FailureLeavesInputAndOutputUnmodified) {
+  Allocator* allocator = DefaultAllocator::GetInstance();
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), tsl::ThreadOptions(),
+                                      "SplitTaskThreadPool",
+                                      /*num_threads=*/2);
+
+  Kernel::ExecuteContext context;
+  auto task = std::make_unique<BatchResourceBase::BatchTask>();
+  // First buffer has batch size 6, second buffer has incompatible batch size 5
+  // so HostBuffer::SplitAlongFirstDimension fails on the second input.
+  task->inputs.push_back(
+      AsHostBuffer<int32_t>(std::vector<int32_t>(24, 1), xla::ifrt::Shape({6, 4})));
+  task->inputs.push_back(
+      AsHostBuffer<int32_t>(std::vector<int32_t>(20, 1), xla::ifrt::Shape({5, 4})));
+  task->context = &context;
+  task->num_outputs = 1;
+  task->output = std::make_shared<BatchResourceBase::BufferMatrix>();
+  task->status = std::make_shared<ThreadSafeStatus>();
+  task->guid = 0;
+  task->start_time = 0;
+
+  std::vector<std::unique_ptr<BatchResourceBase::BatchTask>> output_tasks;
+  EXPECT_THAT(BatchResourceBase::SplitInputTask(
+                  &task, /*open_batch_remaining_slot=*/2, /*max_batch_size=*/4,
+                  &thread_pool, &output_tasks, allocator),
+              StatusIs(absl::StatusCode::kInternal));
+  ASSERT_NE(task, nullptr);
+  EXPECT_TRUE(task->output->empty());
+  EXPECT_TRUE(output_tasks.empty());
 }
 
 TEST_F(BatchResourceBaseTest, DefaultPriorityAwareBatchingOptions) {
