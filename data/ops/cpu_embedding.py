@@ -47,7 +47,7 @@ class DenseCpuEmbeddingLookupTransform(transform.ExportableTransform):
       self,
       resource: cpu_embedding_module.CpuEmbeddingResource,
       feature_names: Union[str, Sequence[str]],
-      pad_value: int = 0,
+      pad_value: Optional[int] = 0,
       embedding_dim: Optional[Union[int, Sequence[int]]] = None,
       output_feature_names: Optional[Sequence[str]] = None,
   ):
@@ -174,13 +174,26 @@ class CpuEmbeddingLookupTransformWrapper(transform.ExportableTransform):
   def get_output_signature(self, input_signature: Any) -> Any:
     return composite_processor_pybind.TypeInfo.host_buffer_vector()
 
+  def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def _bind(
+        ids: Any, row_pointers: Any = None, weights: Any = None
+    ) -> tuple[Any, Any, Any]:
+      return ids, row_pointers, weights
+
+    ids, row_pointers, weights = _bind(*args, **kwargs)
+    return super().__call__(
+        ids,
+        [] if row_pointers is None else row_pointers,
+        [] if weights is None else weights,
+    )
+
 
 def cpu_embedding(
     input_tensors: Any,
     resource: cpu_embedding_module.CpuEmbeddingResource,
     feature_name: Optional[str] = None,
     feature_names: Optional[Sequence[str]] = None,
-    pad_value: int = 0,
+    pad_value: Optional[int] = 0,
     embedding_dim: Optional[Union[int, Sequence[int]]] = None,
 ) -> Any:
   """Functional op for direct dense CPU embedding lookup.
@@ -193,8 +206,9 @@ def cpu_embedding(
     feature_name: Single feature name (used when looking up 1 table).
     feature_names: Sequence of feature names (used when looking up N tables in
       parallel).
-    pad_value: Padding value to ignore during reduction and use for empty rows
-      (default 0).
+    pad_value: Padding value to filter out during reduction (default 0; rows
+      with only padding tokens evaluate to zeros). Pass None to disable pad
+      filtering so every ID (including 0) is looked up as-is.
     embedding_dim: Optional embedding dimension(s).
 
   Returns:

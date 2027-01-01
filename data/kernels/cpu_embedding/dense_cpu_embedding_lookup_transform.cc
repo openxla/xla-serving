@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,6 +51,7 @@ namespace {
 
 struct PreparedLookup {
   std::vector<int64_t> active_ids;
+  absl::Span<const int64_t> embedding_ids;
   std::vector<int32_t> row_pointers;
 };
 
@@ -57,7 +59,7 @@ struct PreparedLookup {
 
 DenseCpuEmbeddingLookupTransform::DenseCpuEmbeddingLookupTransform(
     std::shared_ptr<CpuEmbeddingEngineResource> resource,
-    std::vector<std::string> feature_names, int64_t pad_value,
+    std::vector<std::string> feature_names, std::optional<int64_t> pad_value,
     std::vector<std::string> output_feature_names)
     : resource_(std::move(resource)),
       feature_names_(std::move(feature_names)),
@@ -69,14 +71,15 @@ DenseCpuEmbeddingLookupTransform::DenseCpuEmbeddingLookupTransform(
   }
   debug_string_ = absl::StrCat(
       "DenseCpuEmbeddingLookupTransform(features=[",
-      absl::StrJoin(feature_names_, ", "), "], pad_value=", pad_value_,
+      absl::StrJoin(feature_names_, ", "), "], pad_value=",
+      pad_value_.has_value() ? absl::StrCat(*pad_value_) : "none",
       ", resource=", (resource_ ? absl::StrCat(resource_->id()) : "null"), ")");
 }
 
 absl::StatusOr<std::unique_ptr<DenseCpuEmbeddingLookupTransform>>
 DenseCpuEmbeddingLookupTransform::Create(
     std::shared_ptr<CpuEmbeddingEngineResource> resource,
-    std::vector<std::string> feature_names, int64_t pad_value,
+    std::vector<std::string> feature_names, std::optional<int64_t> pad_value,
     std::vector<std::string> output_feature_names) {
   if (resource == nullptr) {
     return absl::InvalidArgumentError(
@@ -101,7 +104,7 @@ DenseCpuEmbeddingLookupTransform::Create(
 absl::StatusOr<std::unique_ptr<DenseCpuEmbeddingLookupTransform>>
 DenseCpuEmbeddingLookupTransform::CreateForFeature(
     std::shared_ptr<CpuEmbeddingEngineResource> resource,
-    std::string feature_name, int64_t pad_value) {
+    std::string feature_name, std::optional<int64_t> pad_value) {
   return Create(std::move(resource),
                 std::vector<std::string>{std::move(feature_name)}, pad_value,
                 {});
@@ -158,6 +161,10 @@ DenseCpuEmbeddingLookupTransform::operator()(
 
   for (size_t f = 0; f < feature_names_.size(); ++f) {
     const auto& dense_ids = dense_ids_list[f];
+    if (!dense_ids.has_data()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "dense_ids for feature ", feature_names_[f], " is uninitialized."));
+    }
     if (dense_ids.shape().dims().empty()) {
       return absl::InvalidArgumentError(absl::StrCat("dense_ids for feature ",
                                                      feature_names_[f],
@@ -188,25 +195,52 @@ DenseCpuEmbeddingLookupTransform::operator()(
           " exceeds INT32_MAX: ", sequence_length));
     }
 
+    const auto dtype_kind = dense_ids.dtype().kind();
+    if (dtype_kind != xla::ifrt::DType::Kind::kS64 &&
+        dtype_kind != xla::ifrt::DType::Kind::kS32) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "dense_ids for feature ", feature_names_[f],
+          " must be kS64 or kS32, got kind: ", static_cast<int>(dtype_kind)));
+    }
+
     std::vector<int64_t>& active_ids = prepared[f].active_ids;
-    active_ids.reserve(num_elements);
     std::vector<int32_t>& row_pointers = prepared[f].row_pointers;
     row_pointers.reserve(batch_size + 1);
+
+    if (!pad_value_.has_value()) {
+      // Pad filtering is disabled: look up every element directly without
+      // filtering. `num_elements` is already bounded by INT32_MAX, so
+      // `i * sequence_length` cannot overflow int32_t.
+      for (int64_t i = 0; i <= batch_size; ++i) {
+        row_pointers.push_back(static_cast<int32_t>(i * sequence_length));
+      }
+      if (num_elements > 0) {
+        if (dtype_kind == xla::ifrt::DType::Kind::kS64) {
+          prepared[f].embedding_ids = absl::MakeConstSpan(
+              reinterpret_cast<const int64_t*>(dense_ids.base()), num_elements);
+        } else {
+          const int32_t* id_ptr =
+              reinterpret_cast<const int32_t*>(dense_ids.base());
+          active_ids.assign(id_ptr, id_ptr + num_elements);
+          prepared[f].embedding_ids = active_ids;
+        }
+      }
+      continue;
+    }
+
+    active_ids.reserve(num_elements);
     row_pointers.push_back(0);
+    const int64_t pad_val = *pad_value_;
 
     auto process_ids = [&](const auto* id_ptr) -> absl::Status {
       for (int64_t i = 0; i < batch_size; ++i) {
         int32_t active_count = 0;
         for (int64_t j = 0; j < sequence_length; ++j) {
           int64_t id = id_ptr[i * sequence_length + j];
-          if (id != pad_value_) {
+          if (id != pad_val) {
             active_ids.push_back(id);
             active_count++;
           }
-        }
-        if (active_count == 0) {
-          active_ids.push_back(pad_value_);
-          active_count = 1;
         }
         int32_t next_offset = 0;
         if (!xla_serving::data::utils::SafeAdd(row_pointers.back(), active_count,
@@ -216,20 +250,16 @@ DenseCpuEmbeddingLookupTransform::operator()(
         }
         row_pointers.push_back(next_offset);
       }
+      prepared[f].embedding_ids = active_ids;
       return absl::OkStatus();
     };
 
-    if (dense_ids.dtype().kind() == xla::ifrt::DType::Kind::kS64) {
+    if (dtype_kind == xla::ifrt::DType::Kind::kS64) {
       RETURN_IF_ERROR(
           process_ids(reinterpret_cast<const int64_t*>(dense_ids.base())));
-    } else if (dense_ids.dtype().kind() == xla::ifrt::DType::Kind::kS32) {
+    } else {
       RETURN_IF_ERROR(
           process_ids(reinterpret_cast<const int32_t*>(dense_ids.base())));
-    } else {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "dense_ids for feature ", feature_names_[f],
-          " must be kS64 or kS32, got kind: ",
-          static_cast<int>(dense_ids.dtype().kind())));
     }
   }
 
@@ -246,7 +276,7 @@ DenseCpuEmbeddingLookupTransform::operator()(
                      resource_->GetEmbeddingDim(feature_names_[f]));
     batch_inputs.push_back({
         .feature_name = feature_names_[f],
-        .embedding_ids = prepared[f].active_ids,
+        .embedding_ids = prepared[f].embedding_ids,
         .row_pointers = prepared[f].row_pointers,
         .weights = {},
         .output_allocator =
@@ -281,7 +311,12 @@ absl::StatusOr<TransformConfig> DenseCpuEmbeddingLookupTransform::ToProto()
   transforms::cpu_embedding::DenseCpuEmbeddingLookupArgs args;
   args.mutable_feature_names()->Assign(feature_names_.begin(),
                                        feature_names_.end());
-  args.set_pad_value(pad_value_);
+  if (pad_value_.has_value()) {
+    args.set_pad_value(*pad_value_);
+    args.set_disable_pad_filtering(false);
+  } else {
+    args.set_disable_pad_filtering(true);
+  }
   args.mutable_output_feature_names()->Assign(output_feature_names_.begin(),
                                               output_feature_names_.end());
   if (!feature_names_.empty()) {
@@ -324,8 +359,12 @@ ND_REGISTER_TRANSFORM(DenseCpuEmbeddingLookupTransform,
           std::vector<std::string> output_feature_names(
               args.output_feature_names().begin(),
               args.output_feature_names().end());
+          std::optional<int64_t> pad_value =
+              args.disable_pad_filtering()
+                  ? std::nullopt
+                  : std::optional<int64_t>(args.pad_value());
           return DenseCpuEmbeddingLookupTransform::Create(
-              std::move(resource), std::move(feature_names), args.pad_value(),
+              std::move(resource), std::move(feature_names), pad_value,
               std::move(output_feature_names));
         });
 

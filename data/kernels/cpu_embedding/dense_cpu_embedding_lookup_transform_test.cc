@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,9 +35,11 @@
 #include "data/cpu_embedding/cc/embedding_table.h"  // from @xla_serving
 #include "data/cpu_embedding/cc/feature_spec.h"  // from @xla_serving
 #include "data/kernels/cpu_embedding/cpu_embedding_resource.h"  // from @xla_serving
+#include "data/kernels/cpu_embedding/dense_cpu_embedding_lookup.pb.h"  // from @xla_serving
 #include "data/processor/cc/api/shape.h"  // from @xla_serving
 #include "data/processor/cc/api/transform_context.h"  // from @xla_serving
 #include "data/processor/cc/core/transform.h"  // from @xla_serving
+#include "data/processor/proto/transform_config.pb.h"  // from @xla_serving
 #include "data/resource_manager/cc/asset.h"  // from @xla_serving
 #include "data/resource_manager/cc/resource.h"  // from @xla_serving
 #include "data/test_utils/shape.h"  // from @xla_serving
@@ -528,6 +531,300 @@ TEST(DenseCpuEmbeddingLookupTransformTest, CustomCombinerIsRejected) {
   EXPECT_THAT((*transform)(MakeIdsInput()),
               absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
                                      testing::HasSubstr("custom combiner")));
+}
+
+TEST(DenseCpuEmbeddingLookupTransformTest,
+     AllPaddedRowReturnsZerosWhenTableZeroIsNonZero) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  auto* engine = resource->Get();
+
+  // Table row 0 is intentionally non-zero so we verify all-padded rows emit an
+  // empty CSR row (zero vector) rather than looking up table[pad_value].
+  std::vector<float> table_data = {10.0f, 20.0f, 1.0f, 2.0f};
+  ASSERT_OK_AND_ASSIGN(
+      auto table,
+      cpu_embedding::EmbeddingTable::Create(
+          "table1",
+          cpu_embedding::Array(absl::MakeConstSpan(table_data),
+                               cpu_embedding::Shape({2, 2})),
+          cpu_embedding::EmbeddingTable::CombineMode::kSum));
+  EXPECT_OK(engine->AddLocalTable("table1", std::move(table)));
+  cpu_embedding::FeatureSpec spec;
+  spec.name = "feat1";
+  spec.table_name = "table1";
+  EXPECT_OK(engine->RegisterFeatureSpec(spec));
+  resource->RegisterEmbeddingDim("feat1", 2);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      DenseCpuEmbeddingLookupTransform::CreateForFeature(resource, "feat1",
+                                                         /*pad_value=*/0));
+
+  std::vector<int32_t> ids_vec = {0, 0, 1, 0};
+  xla_serving::HostBuffer ids_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                         xla::ifrt::Shape({2, 2}));
+  absl::c_copy(ids_vec, reinterpret_cast<int32_t*>(ids_hb.base()));
+
+  ASSERT_OK_AND_ASSIGN(auto outputs, (*transform)({std::move(ids_hb)}));
+  ASSERT_EQ(outputs.size(), 1);
+  const float* out_ptr = reinterpret_cast<const float*>(outputs[0].base());
+  // Row 0 ([0, 0]): all pad -> [0.0, 0.0] (not table[0] = [10.0, 20.0]).
+  EXPECT_FLOAT_EQ(out_ptr[0], 0.0f);
+  EXPECT_FLOAT_EQ(out_ptr[1], 0.0f);
+  // Row 1 ([1, 0]): ID 1 only -> [1.0, 2.0].
+  EXPECT_FLOAT_EQ(out_ptr[2], 1.0f);
+  EXPECT_FLOAT_EQ(out_ptr[3], 2.0f);
+}
+
+TEST(DenseCpuEmbeddingLookupTransformTest,
+     SentinelPadValuePreservesValidIdZeroAndZeroesAllPaddedRows) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  auto* engine = resource->Get();
+
+  std::vector<float> table_data = {10.0f, 20.0f, 1.0f, 2.0f};
+  ASSERT_OK_AND_ASSIGN(
+      auto table,
+      cpu_embedding::EmbeddingTable::Create(
+          "table1",
+          cpu_embedding::Array(absl::MakeConstSpan(table_data),
+                               cpu_embedding::Shape({2, 2})),
+          cpu_embedding::EmbeddingTable::CombineMode::kSum));
+  EXPECT_OK(engine->AddLocalTable("table1", std::move(table)));
+  cpu_embedding::FeatureSpec spec;
+  spec.name = "feat1";
+  spec.table_name = "table1";
+  EXPECT_OK(engine->RegisterFeatureSpec(spec));
+  resource->RegisterEmbeddingDim("feat1", 2);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto transform,
+      DenseCpuEmbeddingLookupTransform::CreateForFeature(resource, "feat1",
+                                                         /*pad_value=*/-1));
+
+  // Row 0: [0, 1] -> table[0] + table[1] = [11.0, 22.0] (valid ID 0 kept).
+  // Row 1: [-1, -1] -> empty CSR row -> [0.0, 0.0] (no OOB lookup of -1).
+  std::vector<int32_t> ids_vec = {0, 1, -1, -1};
+  xla_serving::HostBuffer ids_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                         xla::ifrt::Shape({2, 2}));
+  absl::c_copy(ids_vec, reinterpret_cast<int32_t*>(ids_hb.base()));
+
+  ASSERT_OK_AND_ASSIGN(auto outputs, (*transform)({std::move(ids_hb)}));
+  ASSERT_EQ(outputs.size(), 1);
+  const float* out_ptr = reinterpret_cast<const float*>(outputs[0].base());
+  EXPECT_FLOAT_EQ(out_ptr[0], 11.0f);
+  EXPECT_FLOAT_EQ(out_ptr[1], 22.0f);
+  EXPECT_FLOAT_EQ(out_ptr[2], 0.0f);
+  EXPECT_FLOAT_EQ(out_ptr[3], 0.0f);
+}
+
+TEST(DenseCpuEmbeddingLookupTransformTest,
+     DisabledPadFilteringPreservesValidIdZeroFor1DAnd2DInputs) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  auto* engine = resource->Get();
+
+  std::vector<float> table_data = {10.0f, 20.0f, 1.0f, 2.0f};
+  ASSERT_OK_AND_ASSIGN(
+      auto table,
+      cpu_embedding::EmbeddingTable::Create(
+          "table1",
+          cpu_embedding::Array(absl::MakeConstSpan(table_data),
+                               cpu_embedding::Shape({2, 2})),
+          cpu_embedding::EmbeddingTable::CombineMode::kSum));
+  EXPECT_OK(engine->AddLocalTable("table1", std::move(table)));
+  cpu_embedding::FeatureSpec spec;
+  spec.name = "feat1";
+  spec.table_name = "table1";
+  EXPECT_OK(engine->RegisterFeatureSpec(spec));
+  resource->RegisterEmbeddingDim("feat1", 2);
+
+  ASSERT_OK_AND_ASSIGN(auto transform,
+                       DenseCpuEmbeddingLookupTransform::CreateForFeature(
+                           resource, "feat1", /*pad_value=*/std::nullopt));
+  EXPECT_EQ(transform->pad_value(), std::nullopt);
+
+  // 1D int32 univalent IDs [3] containing ID 0.
+  {
+    std::vector<int32_t> ids_vec = {0, 1, 0};
+    xla_serving::HostBuffer ids_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS32),
+                           xla::ifrt::Shape({3}));
+    absl::c_copy(ids_vec, reinterpret_cast<int32_t*>(ids_hb.base()));
+
+    ASSERT_OK_AND_ASSIGN(auto outputs, (*transform)({std::move(ids_hb)}));
+    ASSERT_EQ(outputs.size(), 1);
+    EXPECT_EQ(outputs[0].shape(), xla::ifrt::Shape({3, 2}));
+    const float* out_ptr = reinterpret_cast<const float*>(outputs[0].base());
+    EXPECT_FLOAT_EQ(out_ptr[0], 10.0f);
+    EXPECT_FLOAT_EQ(out_ptr[1], 20.0f);
+    EXPECT_FLOAT_EQ(out_ptr[2], 1.0f);
+    EXPECT_FLOAT_EQ(out_ptr[3], 2.0f);
+    EXPECT_FLOAT_EQ(out_ptr[4], 10.0f);
+    EXPECT_FLOAT_EQ(out_ptr[5], 20.0f);
+  }
+
+  // 2D int64 IDs [2, 2] containing ID 0 (zero-copy path).
+  {
+    std::vector<int64_t> ids_vec = {0, 0, 0, 1};
+    xla_serving::HostBuffer ids_hb(xla::ifrt::DType(xla::ifrt::DType::Kind::kS64),
+                           xla::ifrt::Shape({2, 2}));
+    absl::c_copy(ids_vec, reinterpret_cast<int64_t*>(ids_hb.base()));
+
+    ASSERT_OK_AND_ASSIGN(auto outputs, (*transform)({std::move(ids_hb)}));
+    ASSERT_EQ(outputs.size(), 1);
+    EXPECT_EQ(outputs[0].shape(), xla::ifrt::Shape({2, 2}));
+    const float* out_ptr = reinterpret_cast<const float*>(outputs[0].base());
+    EXPECT_FLOAT_EQ(out_ptr[0], 20.0f);
+    EXPECT_FLOAT_EQ(out_ptr[1], 40.0f);
+    EXPECT_FLOAT_EQ(out_ptr[2], 11.0f);
+    EXPECT_FLOAT_EQ(out_ptr[3], 22.0f);
+  }
+}
+
+TEST(DenseCpuEmbeddingLookupTransformTest,
+     RejectsUninitializedInputAndInvalidDtypeWithDisabledPadFiltering) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  resource->RegisterEmbeddingDim("feat1", 2);
+
+  ASSERT_OK_AND_ASSIGN(auto transform,
+                       DenseCpuEmbeddingLookupTransform::Create(
+                           resource, std::vector<std::string>{"feat1"},
+                           /*pad_value=*/std::nullopt));
+
+  // Uninitialized HostBuffer (!has_data()).
+  EXPECT_THAT((*transform)({xla_serving::HostBuffer()}),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Unsupported dtype (float32) when pad_value == std::nullopt.
+  xla_serving::HostBuffer float_ids(xla::ifrt::DType(xla::ifrt::DType::Kind::kF32),
+                            xla::ifrt::Shape({2}));
+  *reinterpret_cast<float*>(float_ids.base()) = 0.0f;
+  EXPECT_THAT((*transform)({std::move(float_ids)}),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Deserializing a proto with both pad_value and disable_pad_filtering=true
+  // preserves disabled filtering (std::nullopt).
+  TransformConfig both_config;
+  both_config.set_op_name("DenseCpuEmbeddingLookupTransform");
+  transforms::cpu_embedding::DenseCpuEmbeddingLookupArgs both_args;
+  both_args.add_feature_names("feat1");
+  both_args.set_pad_value(7);
+  both_args.set_disable_pad_filtering(true);
+  both_config.mutable_detail()->PackFrom(both_args);
+  ASSERT_OK_AND_ASSIGN(
+      auto deserialized_base,
+      TransformBase::FromProto(both_config, /*resources=*/{resource}));
+  auto* deserialized =
+      dynamic_cast<DenseCpuEmbeddingLookupTransform*>(deserialized_base.get());
+  ASSERT_NE(deserialized, nullptr);
+  EXPECT_EQ(deserialized->pad_value(), std::nullopt);
+}
+
+TEST(DenseCpuEmbeddingLookupTransformTest,
+     ZeroLengthSequenceReturnsZeroVectorsWithAndWithoutPadFiltering) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  auto* engine = resource->Get();
+
+  std::vector<float> table_data = {10.0f, 20.0f, 1.0f, 2.0f};
+  ASSERT_OK_AND_ASSIGN(
+      auto table,
+      cpu_embedding::EmbeddingTable::Create(
+          "table1",
+          cpu_embedding::Array(absl::MakeConstSpan(table_data),
+                               cpu_embedding::Shape({2, 2})),
+          cpu_embedding::EmbeddingTable::CombineMode::kSum));
+  EXPECT_OK(engine->AddLocalTable("table1", std::move(table)));
+  cpu_embedding::FeatureSpec spec;
+  spec.name = "feat1";
+  spec.table_name = "table1";
+  EXPECT_OK(engine->RegisterFeatureSpec(spec));
+  resource->RegisterEmbeddingDim("feat1", 2);
+
+  for (const std::optional<int64_t> pad_value :
+       {std::optional<int64_t>(std::nullopt), std::optional<int64_t>(0)}) {
+    ASSERT_OK_AND_ASSIGN(auto transform,
+                         DenseCpuEmbeddingLookupTransform::CreateForFeature(
+                             resource, "feat1", pad_value));
+    for (const xla::ifrt::DType::Kind kind :
+         {xla::ifrt::DType::Kind::kS64, xla::ifrt::DType::Kind::kS32}) {
+      // Null-backed empty [2, 0] HostBuffer exercises the zero-element guards.
+      xla_serving::HostBuffer empty_ids(nullptr, xla::ifrt::DType(kind),
+                                xla::ifrt::Shape({2, 0}));
+      ASSERT_OK_AND_ASSIGN(auto outputs, (*transform)({std::move(empty_ids)}));
+      ASSERT_EQ(outputs.size(), 1);
+      EXPECT_EQ(outputs[0].shape(), xla::ifrt::Shape({2, 2}));
+      const float* out_ptr = reinterpret_cast<const float*>(outputs[0].base());
+      for (int i = 0; i < 4; ++i) {
+        EXPECT_FLOAT_EQ(out_ptr[i], 0.0f);
+      }
+    }
+  }
+}
+
+TEST(DenseCpuEmbeddingLookupTransformTest,
+     SerializationRoundTripDisabledPadFilteringAndLegacyProto) {
+  auto resource = std::make_shared<TestCpuEmbeddingEngineResource>(
+      "engine_res", std::vector<Asset>{}, "CpuEmbeddingEngineResource");
+  resource->RegisterEmbeddingDim("feat1", 4);
+
+  // Round-trip with pad_value = std::nullopt (disable_pad_filtering = true).
+  ASSERT_OK_AND_ASSIGN(
+      auto orig,
+      DenseCpuEmbeddingLookupTransform::Create(
+          resource, std::vector<std::string>{"feat1"},
+          /*pad_value=*/std::nullopt));
+  ASSERT_OK_AND_ASSIGN(auto proto_config, orig->ToProto());
+  transforms::cpu_embedding::DenseCpuEmbeddingLookupArgs serialized_args;
+  ASSERT_TRUE(proto_config.detail().UnpackTo(&serialized_args));
+  EXPECT_TRUE(serialized_args.disable_pad_filtering());
+  EXPECT_FALSE(serialized_args.has_pad_value());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto deserialized_base,
+      TransformBase::FromProto(proto_config, /*resources=*/{resource}));
+  auto* deserialized =
+      dynamic_cast<DenseCpuEmbeddingLookupTransform*>(deserialized_base.get());
+  ASSERT_NE(deserialized, nullptr);
+  EXPECT_EQ(deserialized->pad_value(), std::nullopt);
+
+  // Round-trip with explicit pad_value = 0.
+  ASSERT_OK_AND_ASSIGN(
+      auto zero_pad_orig,
+      DenseCpuEmbeddingLookupTransform::Create(
+          resource, std::vector<std::string>{"feat1"}, /*pad_value=*/0));
+  ASSERT_OK_AND_ASSIGN(auto zero_pad_config, zero_pad_orig->ToProto());
+  transforms::cpu_embedding::DenseCpuEmbeddingLookupArgs zero_pad_args;
+  ASSERT_TRUE(zero_pad_config.detail().UnpackTo(&zero_pad_args));
+  EXPECT_FALSE(zero_pad_args.disable_pad_filtering());
+  EXPECT_TRUE(zero_pad_args.has_pad_value());
+  EXPECT_EQ(zero_pad_args.pad_value(), 0);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto zero_pad_base,
+      TransformBase::FromProto(zero_pad_config, /*resources=*/{resource}));
+  auto* zero_pad_deserialized =
+      dynamic_cast<DenseCpuEmbeddingLookupTransform*>(zero_pad_base.get());
+  ASSERT_NE(zero_pad_deserialized, nullptr);
+  EXPECT_EQ(zero_pad_deserialized->pad_value(), 0);
+
+  // Legacy proto without disable_pad_filtering or explicit pad_value defaults
+  // to pad_value = 0 for backwards compatibility.
+  TransformConfig legacy_config;
+  legacy_config.set_op_name("DenseCpuEmbeddingLookupTransform");
+  transforms::cpu_embedding::DenseCpuEmbeddingLookupArgs legacy_args;
+  legacy_args.add_feature_names("feat1");
+  legacy_config.mutable_detail()->PackFrom(legacy_args);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto legacy_base,
+      TransformBase::FromProto(legacy_config, /*resources=*/{resource}));
+  auto* legacy_transform =
+      dynamic_cast<DenseCpuEmbeddingLookupTransform*>(legacy_base.get());
+  ASSERT_NE(legacy_transform, nullptr);
+  EXPECT_EQ(legacy_transform->pad_value(), 0);
 }
 
 }  // namespace

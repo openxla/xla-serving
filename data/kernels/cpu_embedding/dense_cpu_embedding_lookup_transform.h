@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,13 +37,12 @@ namespace xla_serving::data::composite {
 
 // Transform for high-performance dense CPU embedding lookup.
 //
-// Accepts 2D dense ID tensors of shape [batch_size, sequence_length] (dtype S32
-// or S64) for one or more features. Converts non-padding tokens (where ID !=
-// pad_value) into CSR representation, executes parallel multi-threaded lookups
-// with pooling on CpuEmbeddingEngine, and returns dense float32 tensors of
-// shape [batch_size, embedding_dim]. If a sequence consists entirely of
-// padding tokens, a single pad_value token is retained to ensure valid CSR
-// bounds.
+// Accepts dense ID tensors of rank >= 1 (e.g. [batch_size] or
+// [batch_size, sequence_length], dtype S32 or S64) for one or more features.
+// When `pad_value` is set, tokens equal to `*pad_value` are filtered out before
+// CSR lookup, and rows containing only padding tokens produce an empty CSR row
+// (evaluating to a zero embedding vector). When `pad_value` is `std::nullopt`,
+// padding filtering is disabled and every ID (including 0) is looked up as-is.
 //
 // Lookups go through CpuEmbeddingEngine::ExecuteBatch(), which writes
 // directly into the output tensors. Features registered with a non-zero
@@ -52,12 +52,14 @@ class DenseCpuEmbeddingLookupTransform : public TransformBase {
  public:
   static absl::StatusOr<std::unique_ptr<DenseCpuEmbeddingLookupTransform>>
   Create(std::shared_ptr<CpuEmbeddingEngineResource> resource,
-         std::vector<std::string> feature_names, int64_t pad_value = 0,
+         std::vector<std::string> feature_names,
+         std::optional<int64_t> pad_value = 0,
          std::vector<std::string> output_feature_names = {});
 
   static absl::StatusOr<std::unique_ptr<DenseCpuEmbeddingLookupTransform>>
   CreateForFeature(std::shared_ptr<CpuEmbeddingEngineResource> resource,
-                   std::string feature_name, int64_t pad_value = 0);
+                   std::string feature_name,
+                   std::optional<int64_t> pad_value = 0);
 
   std::vector<std::shared_ptr<xla_serving::data::Resource>> GetAllResources()
       const override;
@@ -79,17 +81,17 @@ class DenseCpuEmbeddingLookupTransform : public TransformBase {
   const std::vector<std::string>& feature_names() const {
     return feature_names_;
   }
-  int64_t pad_value() const { return pad_value_; }
+  std::optional<int64_t> pad_value() const { return pad_value_; }
 
  private:
   DenseCpuEmbeddingLookupTransform(
       std::shared_ptr<CpuEmbeddingEngineResource> resource,
-      std::vector<std::string> feature_names, int64_t pad_value,
+      std::vector<std::string> feature_names, std::optional<int64_t> pad_value,
       std::vector<std::string> output_feature_names);
 
   std::shared_ptr<CpuEmbeddingEngineResource> resource_;
   std::vector<std::string> feature_names_;
-  int64_t pad_value_ = 0;
+  std::optional<int64_t> pad_value_ = 0;
   std::vector<std::string> output_feature_names_;
   std::vector<api::TypeInfo> input_types_;
   std::vector<api::TypeInfo> output_types_;

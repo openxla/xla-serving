@@ -149,6 +149,7 @@ cc_test(
     ],
     deps = [
         ":cpu_embedding_resource",
+        ":dense_cpu_embedding_lookup_cc_proto",
         ":dense_cpu_embedding_lookup_transform",
         "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/log:check",
@@ -165,6 +166,7 @@ cc_test(
         "@xla_serving//data/processor/cc/api:shape",
         "@xla_serving//data/processor/cc/api:transform_context",
         "@xla_serving//data/processor/cc/core:transform",
+        "@xla_serving//data/processor/proto:transform_config_cc_proto",
         "@xla_serving//data/resource_manager/cc:asset",
         "@xla_serving//data/resource_manager/cc:resource",
         "@xla_serving//data/test_utils:shape",
@@ -193,6 +195,7 @@ cc_library(
     deps = [
         ":cpu_embedding_cc_proto",
         ":cpu_embedding_resource",
+        "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_macros",
@@ -239,6 +242,7 @@ cc_test(
         "@xla_serving//data/processor/cc/api:shape",
         "@xla_serving//data/processor/cc/api:transform_context",
         "@xla_serving//data/processor/cc/api:value",
+        "@xla_serving//data/processor/cc/core:transform",
         "@xla_serving//data/resource_manager/cc:asset",
         "@xla_serving//data/resource_manager/cc:resource",
         "@xla_serving//data/test_utils:shape",

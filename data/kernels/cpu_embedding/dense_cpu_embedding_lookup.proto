@@ -29,5 +29,10 @@ message DenseCpuEmbeddingLookupArgs {
 
   // Legacy single feature name field for backward compatibility.
   optional string feature_name = 4;
+
+  // When true, disables padding token filtering so every input ID (including
+  // ID 0) is looked up as-is. Takes precedence over `pad_value` if both are
+  // set.
+  bool disable_pad_filtering = 5;
 }
 
