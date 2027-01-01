@@ -29,11 +29,13 @@ class BucketPadTransform(transform.ExportableTransform):
       target_dimensions: Sequence[int],
       axis: int = -1,
       pad_value: Union[int, float, bool, None] = None,
+      metric_name: str = "",
   ):
-    super().__init__(target_dimensions, axis, pad_value)
+    super().__init__(target_dimensions, axis, pad_value, metric_name)
     self._target_dimensions = list(target_dimensions)
     self._axis = axis
     self._pad_value = pad_value
+    self._metric_name = metric_name
 
     pad_proto = default_value_pb2.DefaultValue()
     if isinstance(pad_value, bool):
@@ -44,7 +46,7 @@ class BucketPadTransform(transform.ExportableTransform):
       pad_proto.float_value = pad_value
 
     self._transform = bucket_pad_transform_pybind.BucketPadTransform(
-        self._target_dimensions, self._axis, pad_proto
+        self._target_dimensions, self._axis, pad_proto, self._metric_name
     )
 
   def initialize(self, input_signature: Any) -> None:
@@ -59,9 +61,15 @@ def bucket_pad(
     target_dimensions: Sequence[int],
     axis: int = -1,
     pad_value: Union[int, float, bool, None] = None,
+    metric_name: str = "",
 ) -> Any:
   """Functional op for bucket padding."""
-  t = BucketPadTransform(target_dimensions, axis=axis, pad_value=pad_value)
+  t = BucketPadTransform(
+      target_dimensions,
+      axis=axis,
+      pad_value=pad_value,
+      metric_name=metric_name,
+  )
   return t(input_tensor)
 
 

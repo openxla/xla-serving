@@ -65,7 +65,12 @@ py_test(
     deps = [
         ":bucket_pad",
         "@absl_py//absl/testing:absltest",
+        "@xla_serving//data/kernels/bucket_pad:bucket_pad_transform_py_pb2",
+        "@xla_serving//data/kernels/bucket_pad:bucket_pad_transform_pybind",
+        "@xla_serving//data/processor/cc/utils:default_value_py_pb2",
+        "@xla_serving//data/processor/proto:transform_config_py_pb2",  # buildcleaner: keep (OSS Bazel strips py_deps)
         "@xla_serving//data/processor/python:composite_processor_pybind",
+        "@xla_serving_pypi//ml_dtypes",  # buildcleaner: keep (OSS Bazel strips py_deps)
         "@xla_serving_pypi//numpy",
     ],
 )
