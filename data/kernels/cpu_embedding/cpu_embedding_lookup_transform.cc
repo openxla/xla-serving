@@ -17,12 +17,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"  // from @abseil-cpp
 #include "absl/container/flat_hash_set.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/status/status_macros.h"
@@ -53,10 +55,133 @@ struct PreparedLookup {
   int64_t batch_size = 0;
   std::vector<int64_t> converted_ids;
   absl::Span<const int64_t> embedding_ids;
-  std::vector<int32_t> generated_row_pointers;
+  std::vector<int32_t> owned_row_pointers;
   absl::Span<const int32_t> row_pointers;
   absl::Span<const float> weights;
 };
+
+// Validates sparse CSR inputs and populates `lookup.row_pointers`,
+// `lookup.batch_size`, and `lookup.weights`. Supports int32 and int64 row
+// pointers and optional (nullable) weights.
+absl::Status ValidateAndPrepareSparseInputs(
+    const xla_serving::HostBuffer& ids, const xla_serving::HostBuffer& row_pointers,
+    const xla_serving::HostBuffer* absl_nullable weights, PreparedLookup& lookup) {
+  if (!ids.has_data()) {
+    return absl::InvalidArgumentError("ids HostBuffer is uninitialized.");
+  }
+  if (!row_pointers.has_data()) {
+    return absl::InvalidArgumentError(
+        "row_pointers HostBuffer is uninitialized.");
+  }
+  if (row_pointers.shape().dims().empty()) {
+    return absl::InvalidArgumentError(
+        "row_pointers HostBuffer must be at least 1D (got scalar).");
+  }
+  if (weights != nullptr && !weights->has_data()) {
+    return absl::InvalidArgumentError("weights HostBuffer is uninitialized.");
+  }
+
+  if (ids.dtype().kind() != xla::ifrt::DType::Kind::kS64 &&
+      ids.dtype().kind() != xla::ifrt::DType::Kind::kS32) {
+    return absl::InvalidArgumentError("Embedding IDs must be int32 or int64.");
+  }
+  const xla::ifrt::DType::Kind rp_kind = row_pointers.dtype().kind();
+  if (rp_kind != xla::ifrt::DType::Kind::kS32 &&
+      rp_kind != xla::ifrt::DType::Kind::kS64) {
+    return absl::InvalidArgumentError(
+        "Row pointers must be int32 (kS32) or int64 (kS64).");
+  }
+  if (weights != nullptr && weights->shape().num_elements() > 0 &&
+      weights->dtype().kind() != xla::ifrt::DType::Kind::kF32) {
+    return absl::InvalidArgumentError("Weights must be float32 (kF32).");
+  }
+
+  if (ids.shape().num_elements() > 0 && ids.base() == nullptr) {
+    return absl::InvalidArgumentError("ids HostBuffer base pointer is null.");
+  }
+  if (row_pointers.shape().num_elements() > 0 &&
+      row_pointers.base() == nullptr) {
+    return absl::InvalidArgumentError(
+        "row_pointers HostBuffer base pointer is null.");
+  }
+  if (weights != nullptr && weights->shape().num_elements() > 0 &&
+      weights->base() == nullptr) {
+    return absl::InvalidArgumentError(
+        "weights HostBuffer base pointer is null.");
+  }
+
+  const size_t ids_size = static_cast<size_t>(ids.shape().num_elements());
+  size_t rp_size = 0;
+  if (rp_kind == xla::ifrt::DType::Kind::kS32) {
+    auto rp_flat = row_pointers.unaligned_flat<int32_t>();
+    rp_size = rp_flat.size();
+    if (rp_size < 2) {
+      return absl::InvalidArgumentError(
+          "Row pointers must have at least 2 elements.");
+    }
+    const int32_t* rp_ptr = rp_flat.data();
+    if (rp_ptr[0] != 0) {
+      return absl::InvalidArgumentError(
+          "First element of row pointers must be 0.");
+    }
+    if (rp_ptr[rp_size - 1] < 0) {
+      return absl::InvalidArgumentError(
+          "Last element of row pointers must be non-negative.");
+    }
+    if (static_cast<size_t>(rp_ptr[rp_size - 1]) != ids_size) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Embedding ids size (%d) does not match last element of row pointers "
+          "(%d)",
+          ids_size, rp_ptr[rp_size - 1]));
+    }
+    lookup.row_pointers = absl::MakeConstSpan(rp_ptr, rp_size);
+  } else {
+    auto rp_flat = row_pointers.unaligned_flat<int64_t>();
+    rp_size = rp_flat.size();
+    if (rp_size < 2) {
+      return absl::InvalidArgumentError(
+          "Row pointers must have at least 2 elements.");
+    }
+    const int64_t* rp_ptr = rp_flat.data();
+    lookup.owned_row_pointers.resize(rp_size);
+    for (size_t idx = 0; idx < rp_size; ++idx) {
+      const int64_t val = rp_ptr[idx];
+      if (val < 0 || val > std::numeric_limits<int32_t>::max()) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Row pointer value %d at index %d is out of int32 range [0, %d].",
+            val, idx, std::numeric_limits<int32_t>::max()));
+      }
+      lookup.owned_row_pointers[idx] = static_cast<int32_t>(val);
+    }
+    if (lookup.owned_row_pointers[0] != 0) {
+      return absl::InvalidArgumentError(
+          "First element of row pointers must be 0.");
+    }
+    if (static_cast<size_t>(lookup.owned_row_pointers[rp_size - 1]) !=
+        ids_size) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Embedding ids size (%d) does not match last element of row pointers "
+          "(%d)",
+          ids_size, lookup.owned_row_pointers[rp_size - 1]));
+    }
+    lookup.row_pointers = absl::MakeConstSpan(lookup.owned_row_pointers);
+  }
+
+  lookup.batch_size = static_cast<int64_t>(rp_size - 1);
+  if (weights != nullptr && weights->shape().num_elements() > 0) {
+    auto w_flat = weights->unaligned_flat<float>();
+    const size_t weights_size = w_flat.size();
+    if (weights_size != ids_size) {
+      return absl::InvalidArgumentError(
+          absl::StrFormat("Weights size (%d) does not match expected size (%d)",
+                          weights_size, ids_size));
+    }
+    lookup.weights = absl::MakeConstSpan(w_flat.data(), weights_size);
+  } else {
+    lookup.weights = {};
+  }
+  return absl::OkStatus();
+}
 
 xla_serving::HostBuffer AllocateOutput(int64_t batch_size, size_t size) {
   if (batch_size > 0 && size % batch_size == 0) {
@@ -155,92 +280,6 @@ CpuEmbeddingLookupTransform::GetAllResources() const {
   return {resource_};
 }
 
-// Static helper to validate lookup inputs.
-absl::Status ValidateLookupInputs(const xla_serving::HostBuffer& ids,
-                                  const xla_serving::HostBuffer& row_pointers,
-                                  const xla_serving::HostBuffer& weights) {
-  if (row_pointers.shape().dims().empty()) {
-    return absl::InvalidArgumentError(
-        "row_pointers HostBuffer must be at least 1D (got scalar).");
-  }
-  if (ids.DebugString() == "Empty host buffer") {
-    return absl::InvalidArgumentError("ids HostBuffer is uninitialized.");
-  }
-  if (row_pointers.DebugString() == "Empty host buffer") {
-    return absl::InvalidArgumentError(
-        "row_pointers HostBuffer is uninitialized.");
-  }
-  if (weights.DebugString() == "Empty host buffer") {
-    return absl::InvalidArgumentError("weights HostBuffer is uninitialized.");
-  }
-
-  if (ids.dtype().kind() != xla::ifrt::DType::Kind::kS64 &&
-      ids.dtype().kind() != xla::ifrt::DType::Kind::kS32) {
-    return absl::InvalidArgumentError("Embedding IDs must be int32 or int64.");
-  }
-  if (row_pointers.dtype().kind() != xla::ifrt::DType::Kind::kS32) {
-    return absl::InvalidArgumentError("Row pointers must be int32 (kS32).");
-  }
-  if (weights.shape().num_elements() > 0 &&
-      weights.dtype().kind() != xla::ifrt::DType::Kind::kF32) {
-    return absl::InvalidArgumentError("Weights must be float32 (kF32).");
-  }
-
-  if (ids.shape().num_elements() > 0 && ids.base() == nullptr) {
-    return absl::InvalidArgumentError("ids HostBuffer base pointer is null.");
-  }
-  if (row_pointers.shape().num_elements() > 0 &&
-      row_pointers.base() == nullptr) {
-    return absl::InvalidArgumentError(
-        "row_pointers HostBuffer base pointer is null.");
-  }
-  if (weights.shape().num_elements() > 0 && weights.base() == nullptr) {
-    return absl::InvalidArgumentError(
-        "weights HostBuffer base pointer is null.");
-  }
-
-  auto rp_flat = row_pointers.flat<int32_t>();
-  size_t rp_size = rp_flat.size();
-  if (rp_size < 2) {
-    return absl::InvalidArgumentError(
-        "Row pointers must have at least 2 elements.");
-  }
-  const int32_t* rp_ptr = rp_flat.data();
-  if (rp_ptr[0] != 0) {
-    return absl::InvalidArgumentError(
-        "First element of row pointers must be 0.");
-  }
-
-  size_t ids_size = 0;
-  if (ids.dtype().kind() == xla::ifrt::DType::Kind::kS32) {
-    ids_size = ids.flat<int32_t>().size();
-  } else {
-    ids_size = ids.flat<int64_t>().size();
-  }
-
-  if (rp_ptr[rp_size - 1] < 0) {
-    return absl::InvalidArgumentError(
-        "Last element of row pointers must be non-negative.");
-  }
-
-  if (static_cast<size_t>(rp_ptr[rp_size - 1]) != ids_size) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "Embedding ids size (%d) does not match last element of row pointers "
-        "(%d)",
-        ids_size, rp_ptr[rp_size - 1]));
-  }
-
-  if (weights.shape().num_elements() > 0) {
-    size_t weights_size = weights.flat<float>().size();
-    if (weights_size != ids_size) {
-      return absl::InvalidArgumentError(
-          absl::StrFormat("Weights size (%d) does not match expected size (%d)",
-                          weights_size, ids_size));
-    }
-  }
-  return absl::OkStatus();
-}
-
 absl::StatusOr<std::vector<xla_serving::HostBuffer>>
 CpuEmbeddingLookupTransform::operator()(
     std::vector<xla_serving::HostBuffer> ids, std::vector<xla_serving::HostBuffer> row_pointers,
@@ -256,78 +295,77 @@ CpuEmbeddingLookupTransform::operator()(
           "CpuEmbeddingLookupTransform expected ", feature_names_.size(),
           " row_pointers buffers, but got ", row_pointers.size(), "."));
     }
-    if (weights.size() != feature_names_.size()) {
+    if (!weights.empty() && weights.size() != feature_names_.size()) {
       return absl::InvalidArgumentError(absl::StrCat(
-          "CpuEmbeddingLookupTransform expected ", feature_names_.size(),
+          "CpuEmbeddingLookupTransform expected 0 or ", feature_names_.size(),
           " weights buffers, but got ", weights.size(), "."));
     }
   }
 
-  // Keep converted IDs and generated row pointers alive through the batch.
+  // Keep converted IDs and generated/narrowed row pointers alive through the
+  // batch.
   std::vector<PreparedLookup> prepared(feature_names_.size());
   for (size_t i = 0; i < feature_names_.size(); ++i) {
     const xla_serving::HostBuffer& ids_hb = ids[i];
     PreparedLookup& lookup = prepared[i];
 
-    if (ids_hb.DebugString() == "Empty host buffer" ||
-        ids_hb.base() == nullptr) {
+    if (!ids_hb.has_data() ||
+        (ids_hb.shape().num_elements() > 0 && ids_hb.base() == nullptr)) {
       return absl::InvalidArgumentError(
           "ids HostBuffer is uninitialized or null.");
     }
 
     if (ids_hb.dtype().kind() == xla::ifrt::DType::Kind::kS32) {
-      auto flat_ids = ids_hb.flat<int32_t>();
-      lookup.converted_ids.assign(flat_ids.data(),
-                                  flat_ids.data() + flat_ids.size());
-      lookup.embedding_ids = absl::MakeConstSpan(lookup.converted_ids);
+      if (ids_hb.shape().num_elements() > 0) {
+        auto flat_ids = ids_hb.unaligned_flat<int32_t>();
+        lookup.converted_ids.assign(flat_ids.data(),
+                                    flat_ids.data() + flat_ids.size());
+        lookup.embedding_ids = absl::MakeConstSpan(lookup.converted_ids);
+      }
     } else if (ids_hb.dtype().kind() == xla::ifrt::DType::Kind::kS64) {
-      auto flat_ids = ids_hb.flat<int64_t>();
-      lookup.embedding_ids =
-          absl::MakeConstSpan(flat_ids.data(), flat_ids.size());
+      if (ids_hb.shape().num_elements() > 0) {
+        auto flat_ids = ids_hb.unaligned_flat<int64_t>();
+        lookup.embedding_ids =
+            absl::MakeConstSpan(flat_ids.data(), flat_ids.size());
+      }
     } else {
       return absl::InvalidArgumentError(
           "Embedding IDs must be int32 or int64.");
     }
 
     if (dense_lookup_) {
-      if (ids_hb.shape().dims().size() != 2) {
+      const absl::Span<const int64_t> id_dims = ids_hb.shape().dims();
+      if (id_dims.size() != 1 && id_dims.size() != 2) {
         return absl::InvalidArgumentError(
-            "Dense embedding IDs must be a 2D HostBuffer [batch_size, "
-            "valency].");
+            "Dense embedding IDs must be a 1D [batch_size] or 2D "
+            "[batch_size, valency] HostBuffer.");
       }
-      lookup.batch_size = ids_hb.shape().dims()[0];
-      const int64_t valency = ids_hb.shape().dims()[1];
+      lookup.batch_size = id_dims[0];
+      const int64_t valency = id_dims.size() == 2 ? id_dims[1] : 1;
       if (lookup.batch_size < 0 || valency < 0) {
         return absl::InvalidArgumentError(
             "Dense embedding IDs dimensions must be non-negative.");
       }
-      if (lookup.batch_size >= INT32_MAX) {
+      if (lookup.batch_size >= std::numeric_limits<int32_t>::max()) {
         return absl::InvalidArgumentError(
             "Batch size exceeds INT32_MAX bounds.");
       }
-      if (lookup.batch_size > 0 && valency > INT32_MAX / lookup.batch_size) {
+      if (lookup.batch_size > 0 &&
+          valency > std::numeric_limits<int32_t>::max() / lookup.batch_size) {
         return absl::InvalidArgumentError(
             "Batch volume (batch_size * valency) exceeds INT32_MAX bounds.");
       }
-      lookup.generated_row_pointers.resize(lookup.batch_size + 1);
+      lookup.owned_row_pointers.resize(lookup.batch_size + 1);
       for (int64_t b = 0; b <= lookup.batch_size; ++b) {
-        lookup.generated_row_pointers[b] = b * valency;
+        lookup.owned_row_pointers[b] = static_cast<int32_t>(b * valency);
       }
-      lookup.row_pointers = absl::MakeConstSpan(lookup.generated_row_pointers);
+      lookup.row_pointers = absl::MakeConstSpan(lookup.owned_row_pointers);
     } else {
       const xla_serving::HostBuffer& row_pointers_hb = row_pointers[i];
-      const xla_serving::HostBuffer& weights_hb = weights[i];
-
-      RETURN_IF_ERROR(
-          ValidateLookupInputs(ids_hb, row_pointers_hb, weights_hb));
-      lookup.batch_size = row_pointers_hb.shape().num_elements() > 0
-                              ? row_pointers_hb.shape().dims()[0] - 1
-                              : 0;
-
-      auto rp_flat = row_pointers_hb.flat<int32_t>();
-      auto w_flat = weights_hb.flat<float>();
-      lookup.row_pointers = absl::MakeConstSpan(rp_flat.data(), rp_flat.size());
-      lookup.weights = absl::MakeConstSpan(w_flat.data(), w_flat.size());
+      const xla_serving::HostBuffer* absl_nullable weights_hb =
+          weights.empty() ? nullptr : &weights[i];
+      RETURN_IF_ERROR(ValidateAndPrepareSparseInputs(ids_hb, row_pointers_hb,
+                                                     weights_hb, lookup));
     }
   }
 

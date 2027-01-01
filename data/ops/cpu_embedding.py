@@ -174,6 +174,19 @@ class CpuEmbeddingLookupTransformWrapper(transform.ExportableTransform):
   def get_output_signature(self, input_signature: Any) -> Any:
     return composite_processor_pybind.TypeInfo.host_buffer_vector()
 
+  def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    def _bind(
+        ids: Any, row_pointers: Any = None, weights: Any = None
+    ) -> tuple[Any, Any, Any]:
+      return ids, row_pointers, weights
+
+    ids, row_pointers, weights = _bind(*args, **kwargs)
+    return super().__call__(
+        ids,
+        [] if row_pointers is None else row_pointers,
+        [] if weights is None else weights,
+    )
+
 
 def cpu_embedding(
     input_tensors: Any,
