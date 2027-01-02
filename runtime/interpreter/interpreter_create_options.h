@@ -101,6 +101,12 @@ struct InterpreterCreateOptions {
   // outlive the interpreter (including lazily loaded pipelines).
   H2DTransferExecutor* absl_nullable h2d_transfer_executor = nullptr;
 
+  // If true, sets the `use_output_arena` IFRT custom execute option on model
+  // execution kernels (both JIT and AOT) so PJRT allocates non-donated outputs
+  // from a single output arena (TPU only). Skipped for on-host CPU
+  // sub-functions.
+  bool use_output_arena = false;
+
   // AOT Flag. If true, allows falling back to JIT compilation if the AOT
   // artifact is missing or the hardware topology mismatches. By default,
   // this is false, meaning models exported with AOT payloads will fail

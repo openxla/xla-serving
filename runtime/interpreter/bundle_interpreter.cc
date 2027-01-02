@@ -319,6 +319,7 @@ BundleInterpreter::CreateSubInterpreter(absl::string_view model_name) const {
       create_options()->use_allocator_for_d2h_dest;
   sub_options->h2d_transfer_executor =
       create_options()->h2d_transfer_executor;
+  sub_options->use_output_arena = create_options()->use_output_arena;
   sub_options->platform_name = create_options()->platform_name;
   sub_options->target_topology_label = create_options()->target_topology_label;
 

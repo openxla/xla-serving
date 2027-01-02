@@ -217,6 +217,15 @@ absl::StatusOr<std::unique_ptr<Kernel>> StableHloRunnerOp::Create(
     return executor.status();
   }
 
+  bool use_output_arena = false;
+  if (absl::StatusOr<bool> use_output_arena_config =
+          context.GetConfig<bool>(kUseOutputArena);
+      use_output_arena_config.ok()) {
+    use_output_arena = *use_output_arena_config;
+  } else if (!absl::IsNotFound(use_output_arena_config.status())) {
+    return use_output_arena_config.status();
+  }
+
   const size_t num_weights = weights.size();
   StableHloRunnerOptions base_options{
       .client = std::move(ifrt_client),
@@ -227,6 +236,7 @@ absl::StatusOr<std::unique_ptr<Kernel>> StableHloRunnerOp::Create(
       .callback_id = callback_id,
       .h2d_transfer_executor = h2d_transfer_executor,
       .allocator = allocator,
+      .use_output_arena = use_output_arena,
   };
 
   StableHloRunnerMode mode;

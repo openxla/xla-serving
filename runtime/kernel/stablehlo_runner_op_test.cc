@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,8 +48,10 @@
 #include "runtime/kernel/test_utils.h"  // from @xla_serving
 #include "runtime/libs/ifrt/persistent_compilation_cache/ifrt_persistent_compilation_cache.h"  // from @xla_serving
 #include "xla/hlo/ir/hlo_sharding.h"  // from @xla
+#include "xla/python/ifrt/attribute_map.h"  // from @xla
 #include "xla/python/ifrt/dtype.h"  // from @xla
 #include "xla/python/ifrt/executable.h"  // from @xla
+#include "xla/python/ifrt/mock.h"  // from @xla
 #include "xla/python/ifrt/shape.h"  // from @xla
 #include "xla/tests/test_utils.h"  // from @xla
 #include "xla/tsl/lib/core/status_test_util.h"  // from @xla
@@ -604,6 +607,89 @@ TEST_F(SimpleMlirStableHloRunnerOpTest, JitFallbackOptimizerOmitted) {
                           StableHloRunnerOp::Create(builder_context));
   EXPECT_NE(op, nullptr);
   EXPECT_EQ(op->Name(), "StableHloRunnerOp");
+}
+
+TEST_F(SimpleMlirStableHloRunnerOpTest, UseOutputArenaConfigError) {
+  KernelBuilderContext builder_context;
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<StableHlo> stablehlo,
+                          StableHlo::Create({*stablehlo_spec_simple_}));
+  TF_ASSERT_OK(builder_context.SetConfig(kStableHlo, stablehlo));
+  TF_ASSERT_OK(
+      builder_context.SetConfig(kIfrtClient, helper_->GetIfrtClient()));
+  auto thread_pool = std::make_unique<tsl::thread::ThreadPool>(
+      tsl::Env::Default(), tsl::ThreadOptions(), "IfrtShardingTest", 16);
+  TF_ASSERT_OK(
+      builder_context.SetConfig(kIfrtWorkerThreadPool, thread_pool.get()));
+  IfrtLoadedVariableRegistry* registry = helper_->GetLoadedVariableRegistry();
+  TF_ASSERT_OK(
+      builder_context.SetConfig(kIfrtLoadedVariableRegistry, registry));
+  std::vector<std::string> weights = {};
+  TF_ASSERT_OK(builder_context.SetConfig(kWeights, weights));
+  TF_ASSERT_OK(
+      builder_context.SetConfig(kAssignedDevices, assigned_devices_simple_));
+  TF_ASSERT_OK(builder_context.SetConfig(kUseOutputArena, 42));
+
+  EXPECT_THAT(StableHloRunnerOp::Create(builder_context),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("use_output_arena")));
+}
+
+TEST_F(SimpleMlirStableHloRunnerOpTest, UseOutputArenaConfigForwardsToRunner) {
+  using ::absl_testing::IsOkAndHolds;
+  using ::testing::_;
+  using ::testing::DoAll;
+  using ::testing::Return;
+  using ::testing::SaveArg;
+
+  auto mock_exec = std::make_unique<xla::ifrt::MockLoadedExecutable>();
+  EXPECT_CALL(*mock_exec, client())
+      .WillRepeatedly(Return(helper_->GetIfrtClient().get()));
+  EXPECT_CALL(*mock_exec, name()).WillRepeatedly(Return("mock_exec"));
+  EXPECT_CALL(*mock_exec, devices()).WillRepeatedly(Return(std::nullopt));
+
+  xla::ifrt::LoadedExecutable::ExecuteOptions captured_options;
+  EXPECT_CALL(*mock_exec, Execute(_, _, _))
+      .WillOnce(DoAll(SaveArg<1>(&captured_options),
+                      Return(absl::InternalError("Mock Execution Reached"))));
+
+  std::vector<xla::ifrt::LoadedExecutableRef> executables;
+  executables.push_back(xla::ifrt::LoadedExecutableRef(std::move(mock_exec)));
+
+  KernelBuilderContext builder_context;
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<StableHlo> stablehlo,
+                          StableHlo::Create({*stablehlo_spec_simple_}));
+  TF_ASSERT_OK(builder_context.SetConfig(kStableHlo, stablehlo));
+  TF_ASSERT_OK(builder_context.SetConfig(kIfrtLoadedExecutables,
+                                         std::move(executables)));
+  TF_ASSERT_OK(
+      builder_context.SetConfig(kIfrtClient, helper_->GetIfrtClient()));
+  auto thread_pool = std::make_unique<tsl::thread::ThreadPool>(
+      tsl::Env::Default(), tsl::ThreadOptions(), "IfrtShardingTest", 16);
+  TF_ASSERT_OK(
+      builder_context.SetConfig(kIfrtWorkerThreadPool, thread_pool.get()));
+  IfrtLoadedVariableRegistry* registry = helper_->GetLoadedVariableRegistry();
+  TF_ASSERT_OK(
+      builder_context.SetConfig(kIfrtLoadedVariableRegistry, registry));
+  std::vector<std::string> weights = {};
+  TF_ASSERT_OK(builder_context.SetConfig(kWeights, weights));
+  TF_ASSERT_OK(
+      builder_context.SetConfig(kAssignedDevices, assigned_devices_simple_));
+  TF_ASSERT_OK(builder_context.SetConfig(kUseOutputArena, true));
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Kernel> aot_runner,
+                          StableHloRunnerOp::Create(builder_context));
+
+  std::vector<Value> inputs{
+      Value(AsHostBuffer<float>({1.0, 2.0, 3.0, 4.0}, xla::ifrt::Shape({2, 2}))),
+      Value(AsHostBuffer<float>(std::vector<float>(16, 1.0f),
+                                xla::ifrt::Shape({2, 8})))};
+  Kernel::ExecuteContext execute_context{.inputs = absl::MakeSpan(inputs)};
+  EXPECT_THAT(aot_runner->Run(execute_context),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Mock Execution Reached")));
+  ASSERT_TRUE(captured_options.custom_options.has_value());
+  EXPECT_THAT(captured_options.custom_options->Get<bool>("use_output_arena"),
+              IsOkAndHolds(true));
 }
 
 }  // namespace

@@ -84,7 +84,7 @@ absl::StatusOr<std::unique_ptr<StableHloRunnerBase>> CreateJitRunner(
       base_options.thread_pool, *optimizer,
       std::move(base_options.assigned_devices), serving_core_selector,
       base_options.h2d_transfer_executor, base_options.callback_id,
-      base_options.allocator);
+      base_options.allocator, base_options.use_output_arena);
 }
 
 // Registers the JIT `StableHloRunner` factory at link time.

@@ -705,7 +705,8 @@ absl::StatusOr<std::unique_ptr<Kernel>> CreateStableHloRunnerOp(
     IfrtLoadedVariableRegistry* ifrt_loaded_variable_registry,
     std::optional<int64_t> callback_id,
     H2DTransferExecutor* absl_nullable h2d_transfer_executor,
-    absl::Span<const int> device_input_indices = {}) {
+    absl::Span<const int> device_input_indices = {},
+    bool use_output_arena = false) {
   KernelBuilderContext builder;
   TF_ASSIGN_OR_RETURN(
       std::unique_ptr<StableHlo> stablehlo,
@@ -748,6 +749,9 @@ absl::StatusOr<std::unique_ptr<Kernel>> CreateStableHloRunnerOp(
   if (h2d_transfer_executor != nullptr) {
     TF_RETURN_IF_ERROR(
         builder.SetConfig(kH2DTransferExecutor, h2d_transfer_executor));
+  }
+  if (use_output_arena) {
+    TF_RETURN_IF_ERROR(builder.SetConfig(kUseOutputArena, true));
   }
   TF_RETURN_IF_ERROR(
       builder.SetConfig(kStablehloOptimizer, create_options.optimizer.get()));
@@ -808,6 +812,7 @@ absl::Status ValidateInterpreterCreateOptions(
         "Allocator must not be null when use_allocator_for_d2h_dest is true.");
   }
   // `h2d_transfer_executor` is optional (nullptr uses default H2D).
+  // `use_output_arena` is optional (false disables output arena).
   return absl::OkStatus();
 }
 
@@ -1227,7 +1232,7 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadStableHloRunnerOp(
     const xla_saved_model_orchestration::NamedTensorTypeList* named_outputs,
     const std::string& platform_name,
     H2DTransferExecutor* absl_nullable h2d_transfer_executor,
-    absl::Span<const int> device_input_indices) {
+    absl::Span<const int> device_input_indices, bool use_output_arena) {
   TF_ASSIGN_OR_RETURN(
       std::vector<const xla_saved_model_manifest::Function*> stablehlo_funcs,
       GetFunctionsByObjectName(manifest_objects_, model_function_name));
@@ -1276,7 +1281,7 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadStableHloRunnerOp(
       named_outputs, compile_options.has_value() ? &*compile_options : nullptr,
       ifrt_client, *create_options_, create_options_->computation_thread_pool,
       &ifrt_loaded_variable_registry_, callback_id_, h2d_transfer_executor,
-      device_input_indices);
+      device_input_indices, use_output_arena);
 }
 
 absl::StatusOr<Interpreter::AotLoadResult> Interpreter::LoadAotExecutable(
@@ -1387,6 +1392,9 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadAotRunnerOp(
     TF_RETURN_IF_ERROR(builder.SetConfig(
         kH2DTransferExecutor, create_options_->h2d_transfer_executor));
   }
+  if (create_options_->use_output_arena) {
+    TF_RETURN_IF_ERROR(builder.SetConfig(kUseOutputArena, true));
+  }
 
   if (named_inputs != nullptr) {
     TF_ASSIGN_OR_RETURN(FlatSignature input_flat_signature,
@@ -1452,7 +1460,8 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadModelRunnerOp(
   return LoadStableHloRunnerOp(
       component.function_name(), component.weights_name(), named_inputs,
       named_outputs, create_options_->platform_name,
-      create_options_->h2d_transfer_executor, device_input_indices);
+      create_options_->h2d_transfer_executor, device_input_indices,
+      create_options_->use_output_arena);
 }
 
 absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadOnHostFunction(
@@ -1479,7 +1488,8 @@ absl::StatusOr<std::unique_ptr<Kernel>> Interpreter::LoadOnHostFunction(
     return LoadStableHloRunnerOp(
         component.function_name(), component.weights_name(),
         named_signature.inputs, named_signature.outputs,
-        /*platform_name=*/"cpu", /*h2d_transfer_executor=*/nullptr);
+        /*platform_name=*/"cpu", /*h2d_transfer_executor=*/nullptr,
+        /*device_input_indices=*/{}, /*use_output_arena=*/false);
   } else {
     // Handle non-StableHLO functions. Unlike StableHLO functions, they cannot
     // be polymorphic, since their handlers take a single function.
