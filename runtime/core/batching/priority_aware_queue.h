@@ -25,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,7 @@
 #include "absl/log/log.h"  // from @abseil-cpp
 #include "absl/status/status.h"  // from @abseil-cpp
 #include "absl/strings/str_format.h"  // from @abseil-cpp
+#include "absl/strings/string_view.h"  // from @abseil-cpp
 #include "absl/synchronization/mutex.h"  // from @abseil-cpp
 #include "absl/time/clock.h"  // from @abseil-cpp
 #include "runtime/core/batching/batch_scheduler.h"  // from @xla_serving
@@ -48,9 +50,10 @@ namespace internal {
 
 // A priority-aware task queue for SharedBatchScheduler.
 // Manages requests using a single priority queue ordered by criticality
-// (highest first) and arrival time (FIFO within the same criticality).
-// Forms batches lazily at execution time and supports task eviction on a full
-// queue.
+// (highest first), latency priority (highest first), admission order (lowest
+// first, unset last), and arrival time (FIFO for ties). Forms batches lazily at
+// execution time and supports task eviction across (criticality,
+// latency_priority) bands on a full queue.
 template <typename TaskType>
 class PriorityAwareQueue : public QueueBase<TaskType> {
  public:
@@ -94,29 +97,23 @@ class PriorityAwareQueue : public QueueBase<TaskType> {
 
  private:
   struct QueueEntry {
-    mutable std::unique_ptr<TaskType> task;
-    // The timestamp when the task arrived and was enqueued. Represents the
-    // start of the task's queuing life cycle. Used for FIFO ordering within the
-    // same criticality and for batch timeout calculations.
-    uint64_t start_time_micros;
-    tsl::criticality::Criticality criticality;
+    std::unique_ptr<TaskType> task;
+    TaskPriorityKey key;
 
-    // Highest criticality first; FIFO within same criticality.
-    bool operator<(const QueueEntry& other) const {
-      if (criticality != other.criticality) {
-        return criticality > other.criticality;
-      }
-      return start_time_micros < other.start_time_micros;
-    }
+    // If qe1 < qe2, then qe1 is higher priority than qe2.
+    bool operator<(const QueueEntry& other) const { return key < other.key; }
   };
 
   bool CanSplitTask(const TaskType& task) const;
 
   // If queue has capacity, adds task to queue and returns OK.
   // If queue doesn't have capacity:
-  // - If task has higher criticality than lowest criticality task in queue,
-  //   evicts lowest criticality tasks until there is capacity, adds task to
-  //   queue and returns OK.
+  // - If task has a strictly higher (criticality, latency_priority) than the
+  //   lowest priority task in queue, evicts lowest priority tasks until there
+  //   is capacity, adds task to queue and returns OK. Within the lowest
+  //   (criticality, latency_priority), the task with the highest (or unset)
+  //   admission order is evicted first. Tasks of the same criticality and
+  //   latency priority never evict each other, regardless of admission order.
   // - Otherwise, returns UnavailableError.
   // The entire task is either accepted or rejected; partial acceptance is not
   // supported.
@@ -125,8 +122,8 @@ class PriorityAwareQueue : public QueueBase<TaskType> {
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(this->mu_);
 
   // Returns tasks whose sizes sum up to `size`; highest priority tasks are
-  // considered first. Within a priority, tasks that came first are
-  // considered first.
+  // considered first. Within a priority, tasks with a lower admission order are
+  // considered first, then tasks that came first.
   std::vector<QueueEntry> RemoveTask(int size)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(this->mu_);
 
@@ -140,13 +137,10 @@ class PriorityAwareQueue : public QueueBase<TaskType> {
   std::optional<uint64_t> EarliestTaskStartTime() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(this->mu_);
 
-  std::optional<uint64_t> EarliestHighPriorityTaskStartTime() const
+  // Returns the key of the task that RemoveTask() considers first, or
+  // nullopt if the queue is empty.
+  std::optional<TaskPriorityKey> PeekTaskPriorityKey() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(this->mu_);
-
-  std::optional<tsl::criticality::Criticality> HighestCriticality() const
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(this->mu_);
-
-  tsl::criticality::Criticality GetCriticality(const TaskType& task) const;
 
   bool IsSchedulable() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(this->mu_);
 
@@ -251,7 +245,7 @@ PriorityAwareQueue<TaskType>::ScheduleBatchInternal() {
 
   auto batch = std::make_unique<Batch<TaskType>>(++traceme_context_id_counter_);
   for (auto& t : tasks) {
-    batch->AddTask(std::move(t.task), t.start_time_micros);
+    batch->AddTask(std::move(t.task), t.key.start_time_micros);
   }
   batch->Close();
 
@@ -268,19 +262,7 @@ PriorityAwareQueue<TaskType>::PeekBatchPriorityInternal() const {
   if (!IsSchedulable()) {
     return std::nullopt;
   }
-  std::optional<tsl::criticality::Criticality> highest_criticality =
-      HighestCriticality();
-  if (!highest_criticality.has_value()) {
-    return std::nullopt;
-  }
-  const int max_criticality =
-      static_cast<int>(tsl::criticality::Criticality::kCriticalPlus);
-  // Priority is max_criticality - highest_criticality, so kCriticalPlus (3) ->
-  // 0, kCritical (2) -> 1, kSheddablePlus (1) -> 2, kSheddable (0) -> 3.
-  // Lower value means higher priority.
-  return std::make_pair(
-      max_criticality - static_cast<int>(highest_criticality.value()),
-      EarliestHighPriorityTaskStartTime().value());
+  return PeekTaskPriorityKey();
 }
 
 template <typename TaskType>
@@ -304,31 +286,44 @@ bool PriorityAwareQueue<TaskType>::CanSplitTask(const TaskType& task) const {
 template <typename TaskType>
 absl::Status PriorityAwareQueue<TaskType>::AddTask(
     std::unique_ptr<TaskType>* task, uint64_t start_time_micros) {
-  QueueEntry new_task_entry;
-  new_task_entry.criticality = GetCriticality(**task);
-  new_task_entry.start_time_micros = start_time_micros;
+  const TaskPriorityKey new_task_key =
+      TaskPriorityKey::FromTask(**task, start_time_micros);
 
   while (current_queue_size_ + (*task)->size() > max_queue_depth_ &&
          !tasks_.empty()) {
     // Evict if necessary
     auto it = std::prev(tasks_.end());
-    const QueueEntry& lowest_priority_entry = *it;
+    const QueueEntry& eviction_candidate = *it;
 
-    // Would new task be sorted into the queue before the lowest priority
-    // entry?
-    if (new_task_entry < lowest_priority_entry) {
+    // The entry that would be processed last: of the lowest (criticality,
+    // latency_priority), the one with the highest (or unset) admission order.
+    // Only evict across strictly different (criticality, latency_priority)
+    // bands to avoid intra-band eviction cascades under retries.
+    absl::string_view eviction_reason;
+    if (new_task_key.criticality > eviction_candidate.key.criticality) {
+      eviction_reason = kPriorityQueueEvictionReasonCriticality;
+    } else if (new_task_key.criticality == eviction_candidate.key.criticality &&
+               new_task_key.latency_priority >
+                   eviction_candidate.key.latency_priority) {
+      eviction_reason = kPriorityQueueEvictionReasonLatencyPriority;
+    }
+
+    if (!eviction_reason.empty()) {
       // Evict lower-priority tasks to make room for a higher-priority task,
       // even if the higher-priority task may end up being rejected. This is
       // necessary to prevent priority inversion, where a low-priority task
       // could occupy queue space and prevent a high-priority task from being
       // admitted.
       QueueEntry evicted_entry = RemoveEntryInternal(it);
+      RecordPriorityQueueEvictedTaskMetrics(evicted_entry.task->size(),
+                                            eviction_reason);
       if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
         // Terminate the evicted task. FinishTask restores the evicted task's
         // context so the error is reported in its original context rather than
         // under the incoming higher-priority task's context.
-        evicted_entry.task->FinishTask(
-            absl::UnavailableError("Task evicted due to priority queue full."));
+        evicted_entry.task->FinishTask(absl::UnavailableError(absl::StrFormat(
+            "Task evicted due to priority queue full. Reason: %s.",
+            eviction_reason)));
       }
     } else {
       return absl::UnavailableError(
@@ -344,8 +339,7 @@ absl::Status PriorityAwareQueue<TaskType>::AddTask(
         (*task)->size(), max_queue_depth_));
   }
 
-  new_task_entry.task = std::move(*task);
-  AddEntryInternal(std::move(new_task_entry));
+  AddEntryInternal({std::move(*task), new_task_key});
   return absl::OkStatus();
 }
 
@@ -385,19 +379,12 @@ PriorityAwareQueue<TaskType>::RemoveTask(int size) {
 
       // First subtask fits.
       remaining_size -= output_tasks[0]->size();
-      QueueEntry first_split_entry;
-      first_split_entry.task = std::move(output_tasks[0]);
-      first_split_entry.start_time_micros =
-          highest_priority_entry.start_time_micros;
-      first_split_entry.criticality = highest_priority_entry.criticality;
-      tasks_to_schedule.push_back(std::move(first_split_entry));
+      tasks_to_schedule.push_back(
+          {std::move(output_tasks[0]), highest_priority_entry.key});
 
       for (size_t i = 1; i < output_tasks.size(); ++i) {
-        QueueEntry new_entry;
-        new_entry.task = std::move(output_tasks[i]);
-        new_entry.start_time_micros = highest_priority_entry.start_time_micros;
-        new_entry.criticality = highest_priority_entry.criticality;
-        AddEntryInternal(std::move(new_entry));
+        AddEntryInternal(
+            {std::move(output_tasks[i]), highest_priority_entry.key});
       }
     }
 
@@ -411,7 +398,7 @@ PriorityAwareQueue<TaskType>::RemoveTask(int size) {
 template <typename TaskType>
 void PriorityAwareQueue<TaskType>::AddEntryInternal(QueueEntry entry) {
   current_queue_size_ += entry.task->size();
-  start_times_.insert(entry.start_time_micros);
+  start_times_.insert(entry.key.start_time_micros);
   tasks_.insert(std::move(entry));
 }
 
@@ -422,7 +409,7 @@ PriorityAwareQueue<TaskType>::RemoveEntryInternal(
   auto node = tasks_.extract(it);
   QueueEntry& entry = node.value();
   current_queue_size_ -= entry.task->size();
-  auto start_time_it = start_times_.find(entry.start_time_micros);
+  auto start_time_it = start_times_.find(entry.key.start_time_micros);
   if (start_time_it != start_times_.end()) {
     start_times_.erase(start_time_it);
   }
@@ -439,30 +426,12 @@ std::optional<uint64_t> PriorityAwareQueue<TaskType>::EarliestTaskStartTime()
 }
 
 template <typename TaskType>
-std::optional<uint64_t>
-PriorityAwareQueue<TaskType>::EarliestHighPriorityTaskStartTime() const {
+std::optional<TaskPriorityKey>
+PriorityAwareQueue<TaskType>::PeekTaskPriorityKey() const {
   if (tasks_.empty()) {
     return std::nullopt;
   }
-  return tasks_.begin()->start_time_micros;
-}
-
-template <typename TaskType>
-std::optional<tsl::criticality::Criticality>
-PriorityAwareQueue<TaskType>::HighestCriticality() const {
-  if (tasks_.empty()) {
-    return std::nullopt;
-  }
-  return tasks_.begin()->criticality;
-}
-
-template <typename TaskType>
-tsl::criticality::Criticality PriorityAwareQueue<TaskType>::GetCriticality(
-    const TaskType& task) const {
-  if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
-    return task.criticality();
-  }
-  return tsl::criticality::Criticality::kCritical;
+  return tasks_.begin()->key;
 }
 
 template <typename TaskType>

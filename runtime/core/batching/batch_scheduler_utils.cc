@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @abseil-cpp
@@ -26,8 +27,24 @@
 #include "absl/time/time.h"  // from @abseil-cpp
 #include "runtime/core/batching/batch_stats.h"  // from @xla_serving
 #include "runtime/kernel/batching/batch_options_utils.h"  // from @xla_serving
+#include "xla/tsl/lib/monitoring/counter.h"  // from @xla
 
 namespace xla_serving {
+namespace {
+
+auto* priority_queue_evicted_task_count = tsl::monitoring::Counter<1>::New(
+    "/orbax/serving/batching/priority_queue_evicted_task_count",
+    "Tracks the number of tasks evicted from a full priority queue, "
+    "including when the task that evicted them is then rejected.",
+    "reason");
+
+auto* priority_queue_evicted_task_size = tsl::monitoring::Counter<1>::New(
+    "/orbax/serving/batching/priority_queue_evicted_task_size",
+    "Tracks the sum of task sizes evicted from a full priority queue, "
+    "including when the task that evicted them is then rejected.",
+    "reason");
+
+}  // namespace
 
 int GetNextAllowedBatchSize(int batch_size,
                             const std::vector<int32_t>& allowed_batch_sizes,
@@ -151,6 +168,13 @@ int32_t ApplyBatchPaddingPolicy(
   }
 
   return batch_down_size;
+}
+
+void RecordPriorityQueueEvictedTaskMetrics(int64_t size,
+                                           absl::string_view reason) {
+  const std::string reason_label(reason);
+  priority_queue_evicted_task_count->GetCell(reason_label)->IncrementBy(1);
+  priority_queue_evicted_task_size->GetCell(reason_label)->IncrementBy(size);
 }
 
 }  // namespace xla_serving
