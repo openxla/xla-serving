@@ -546,6 +546,14 @@ def save(
       serving_configs,
   )
   _validate_save_params(models, serving_configs)
+  if warmup_examples is not None:
+    serving_signatures = {cfg.serving_signature for cfg in serving_configs}
+    for sig in warmup_examples:
+      if sig not in serving_signatures:
+        raise ValueError(
+            f'Warmup example signature {sig!r} does not match any serving'
+            f' config signature: {list(serving_signatures)}'
+        )
 
   save_bundle = XseModelSaveBundle()
   for cfg in serving_configs:
@@ -554,6 +562,25 @@ def save(
         cfg=cfg,
         save_bundle=save_bundle,
     )
+
+  save_module = save_bundle.manifest_objects.copy()
+
+  is_single_model = len(models) == 1
+  for model_inst in models:
+    if isinstance(model_inst, jax_model.JaxModel):
+      if is_single_model:
+        ckpt_path = constants.DEFAULT_CHECKPOINT_SUBDIR
+      else:
+        ckpt_path = f'{constants.DEFAULT_CHECKPOINT_SUBDIR}/{model_inst.name}'
+      save_module.update(
+          model_inst.save_checkpoint(
+              export_path,
+              checkpoint_path=ckpt_path,
+              weights_name=_checkpoint_weights_name(
+                  model_inst, is_single_model
+              ),
+          )
+      )
 
   supplementals: dict[str, persistence_lib.GlobalSupplemental] = {
       constants.ORCHESTRATION_SUPPLEMENTAL_NAME: (
@@ -584,25 +611,6 @@ def save(
     )
     supplementals.update(tf_supplemental)
 
-  save_module = save_bundle.manifest_objects.copy()
-
-  is_single_model = len(models) == 1
-  for model_inst in models:
-    if isinstance(model_inst, jax_model.JaxModel):
-      if is_single_model:
-        ckpt_path = constants.DEFAULT_CHECKPOINT_SUBDIR
-      else:
-        ckpt_path = f'{constants.DEFAULT_CHECKPOINT_SUBDIR}/{model_inst.name}'
-      save_module.update(
-          model_inst.save_checkpoint(
-              export_path,
-              checkpoint_path=ckpt_path,
-              weights_name=_checkpoint_weights_name(
-                  model_inst, is_single_model
-              ),
-          )
-      )
-
   for on_persist_fn in save_bundle.on_persist_fns:
     on_persist_result = on_persist_fn(export_path)
     for k, v in on_persist_result.items():
@@ -629,11 +637,4 @@ def save(
   )
 
   if warmup_examples is not None:
-    serving_signatures = {cfg.serving_signature for cfg in serving_configs}
-    for sig in warmup_examples:
-      if sig not in serving_signatures:
-        raise ValueError(
-            f'Warmup example signature {sig!r} does not match any serving'
-            f' config signature: {list(serving_signatures)}'
-        )
     warmup.write_warmup_file(warmup_examples, export_path)
