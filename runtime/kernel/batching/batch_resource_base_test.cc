@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,6 +46,7 @@
 #include "runtime/core/host_buffer_test_utils.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
 #include "runtime/core/value_utils.h"  // from @xla_serving
+#include "runtime/interpreter/context.h"  // from @xla_serving
 #include "runtime/kernel/batching/batch_options_utils.h"  // from @xla_serving
 #include "runtime/kernel/batching/test_batch_resource_base.h"  // from @xla_serving
 #include "runtime/kernel/kernel.h"  // from @xla_serving
@@ -1725,6 +1727,50 @@ TEST(SplitInputTaskTest, SubtaskFailurePropagatesError) {
   EXPECT_TRUE(context.outputs.empty());
 }
 
+TEST(SplitInputTaskTest, SubtasksKeepLatencyPriorityAndAdmissionOrder) {
+  Allocator* allocator = DefaultAllocator::GetInstance();
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), tsl::ThreadOptions(),
+                                      "SplitTaskThreadPool",
+                                      /*num_threads=*/2);
+
+  Kernel::ExecuteContext context;
+  auto task = std::make_unique<BatchResourceBase::BatchTask>();
+  std::vector<int32_t> data(24, 1);
+  task->inputs.push_back(AsHostBuffer<int32_t>(data, xla::ifrt::Shape({6, 4})));
+  task->context = &context;
+  task->num_outputs = 1;
+  task->output = std::make_shared<BatchResourceBase::BufferMatrix>();
+  task->status = std::make_shared<ThreadSafeStatus>();
+  task->guid = 0;
+  task->start_time = 0;
+  task->latency_priority_val = 1;
+  task->admission_order_val = 7;
+  task->set_done_callback([](absl::Status) {});
+
+  std::vector<std::unique_ptr<BatchResourceBase::BatchTask>> split;
+  ASSERT_OK(BatchResourceBase::SplitInputTask(
+      &task, /*open_batch_remaining_slot=*/2, /*max_batch_size=*/4,
+      &thread_pool, &split, allocator));
+  ASSERT_EQ(split.size(), 2);
+
+  std::vector<std::unique_ptr<BatchResourceBase::BatchTask>> resplit;
+  ASSERT_OK(BatchResourceBase::SplitInputTask(
+      &split[1], /*open_batch_remaining_slot=*/1, /*max_batch_size=*/4,
+      &thread_pool, &resplit, allocator));
+  ASSERT_EQ(resplit.size(), 2);
+
+  for (const auto* subtask :
+       {split[0].get(), resplit[0].get(), resplit[1].get()}) {
+    EXPECT_EQ(subtask->latency_priority(), 1);
+    EXPECT_EQ(subtask->admission_order(), 7);
+  }
+
+  split[0]->FinishTask(absl::UnavailableError("No output"));
+  for (auto& subtask : resplit) {
+    subtask->FinishTask(absl::UnavailableError("No output"));
+  }
+}
+
 TEST_F(BatchResourceBaseTest, DefaultPriorityAwareBatchingOptions) {
   BatchResourceBase::BatcherT::QueueOptions queue_options =
       TestBatchResourceBase::GetBatcherQueueOptions(
@@ -1951,6 +1997,130 @@ TEST_F(BatchResourceBaseTest,
   EXPECT_THAT(TestBatchResourceBase::ValidateBatch(uninit_batch),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        testing::HasSubstr("is uninitialized")));
+}
+
+TEST_F(BatchResourceBaseTest, BatchPropagatesHighestPriorityAndLatestDeadline) {
+  std::shared_ptr<SharedBatchScheduler<BatchResourceBase::BatchTask>> batcher;
+  TF_ASSERT_OK(SharedBatchScheduler<BatchResourceBase::BatchTask>::Create(
+      GetDefaultBatcherOptions(/*num_batch_threads=*/1), &batcher));
+  // A priority-aware queue that only runs a batch once it has two inputs (long
+  // batch timeout).
+  std::vector<int32_t> allowed_batch_sizes = {2};
+  PriorityAwareBatchingOptions priority_aware_options;
+  priority_aware_options.max_queue_depth = 8;
+  BatchResourceBase::BatcherT::QueueOptions queue_options =
+      TestBatchResourceBase::GetBatcherQueueOptions(
+          /*num_batch_threads=*/1, /*max_batch_size=*/2,
+          /*batch_timeout_micros=*/100 * 1000 * 1000,
+          /*max_enqueued_batches=*/4, allowed_batch_sizes,
+          /*enable_large_batch_splitting=*/false, /*disable_padding=*/false,
+          /*pad_variable_length_inputs=*/false, kPadUpPolicy,
+          /*low_priority_max_batch_size=*/0,
+          /*low_priority_batch_timeout_micros=*/0,
+          /*low_priority_max_enqueued_batches=*/0,
+          /*low_priority_allowed_batch_sizes=*/{},
+          MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
+          PriorityBatchingPolicy::kPriorityAware, priority_aware_options,
+          thread_pool_.get(), allocator_);
+  tsl::core::RefCountPtr<TestBatchResourceBase> batch_resource(
+      new TestBatchResourceBase(batcher, queue_options, allowed_batch_sizes,
+                                /*low_priority_allowed_batch_sizes=*/{},
+                                thread_pool_.get()));
+
+  struct Call {
+    std::vector<Value> inputs;
+    Kernel::ExecuteContext context;
+    tsl::Future<> future;
+  };
+  int64_t next_guid = 0;
+  auto start_call = [&](absl::Time deadline, int32_t latency_priority,
+                        std::optional<int64_t> admission_order) {
+    auto call = std::make_unique<Call>();
+    call->inputs.push_back(
+        Value(AsHostBuffer<int32_t>({1, 2, 3, 4}, xla::ifrt::Shape({1, 4}))));
+    call->context.inputs = call->inputs;
+    call->context.metadata = {.model_name = kModelName,
+                              .model_version = kModelVersion};
+    call->context.run_context.cancellation_context.deadline = deadline;
+    call->context.run_context.latency_priority = latency_priority;
+    call->context.run_context.admission_order = admission_order;
+    auto [promise, future] = tsl::MakePromise<>();
+    call->future = std::move(future);
+    TF_EXPECT_OK(batch_resource->RegisterInput(
+        next_guid++, &call->context, /*num_outputs=*/1, "batch_queue",
+        []() { return std::make_unique<BatchResourceBase::BatchTask>(); },
+        [promise = std::move(promise)](absl::Status status) mutable {
+          promise.Set(status);
+        }));
+    return call;
+  };
+
+  const absl::Time tight_deadline = absl::Now() + absl::Hours(1);
+  const absl::Time loose_deadline = absl::Now() + absl::Hours(2);
+
+  // The task of the lower latency priority has the later deadline. The batch
+  // runs with the latest deadline, and with the latency priority and admission
+  // order of the task of the higher latency priority.
+  {
+    auto low_priority = start_call(loose_deadline, /*latency_priority=*/0,
+                                   /*admission_order=*/100);
+    auto high_priority = start_call(tight_deadline, /*latency_priority=*/1,
+                                    /*admission_order=*/5);
+    TF_ASSERT_OK(low_priority->future.Await());
+    TF_ASSERT_OK(high_priority->future.Await());
+    const RunContext run_context = batch_resource->propagated_run_context();
+    EXPECT_EQ(run_context.cancellation_context.deadline, loose_deadline);
+    EXPECT_EQ(run_context.latency_priority, 1);
+    EXPECT_EQ(run_context.admission_order, 5);
+  }
+
+  // The same latency priority: the task with an admission order wins over the
+  // one without, even though that one has the later deadline.
+  {
+    auto without_admission_order =
+        start_call(loose_deadline, /*latency_priority=*/1,
+                   /*admission_order=*/std::nullopt);
+    auto with_admission_order = start_call(
+        tight_deadline, /*latency_priority=*/1, /*admission_order=*/7);
+    TF_ASSERT_OK(without_admission_order->future.Await());
+    TF_ASSERT_OK(with_admission_order->future.Await());
+    const RunContext run_context = batch_resource->propagated_run_context();
+    EXPECT_EQ(run_context.cancellation_context.deadline, loose_deadline);
+    EXPECT_EQ(run_context.latency_priority, 1);
+    EXPECT_EQ(run_context.admission_order, 7);
+  }
+
+  // An unsupported latency priority (99) is ranked as 0, so the task of latency
+  // priority 1 wins.
+  {
+    auto unsupported = start_call(loose_deadline, /*latency_priority=*/99,
+                                  /*admission_order=*/1);
+    auto supported = start_call(tight_deadline, /*latency_priority=*/1,
+                                /*admission_order=*/10);
+    TF_ASSERT_OK(unsupported->future.Await());
+    TF_ASSERT_OK(supported->future.Await());
+    const RunContext run_context = batch_resource->propagated_run_context();
+    EXPECT_EQ(run_context.cancellation_context.deadline, loose_deadline);
+    EXPECT_EQ(run_context.latency_priority, 1);
+    EXPECT_EQ(run_context.admission_order, 10);
+  }
+
+  // An unsupported latency priority (99) is ranked as 0, so it ties with
+  // latency priority 0 and wins on admission order. Its latency priority is
+  // propagated as set on the request, as it is for an unbatched request.
+  {
+    auto unsupported = start_call(loose_deadline, /*latency_priority=*/99,
+                                  /*admission_order=*/3);
+    auto without_admission_order =
+        start_call(tight_deadline, /*latency_priority=*/0,
+                   /*admission_order=*/std::nullopt);
+    TF_ASSERT_OK(unsupported->future.Await());
+    TF_ASSERT_OK(without_admission_order->future.Await());
+    const RunContext run_context = batch_resource->propagated_run_context();
+    EXPECT_EQ(run_context.cancellation_context.deadline, loose_deadline);
+    EXPECT_EQ(run_context.latency_priority, 99);
+    EXPECT_EQ(run_context.admission_order, 3);
+  }
 }
 
 }  // namespace

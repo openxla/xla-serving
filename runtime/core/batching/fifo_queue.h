@@ -39,6 +39,7 @@
 #include "runtime/core/batching/batch_scheduler_utils.h"  // from @xla_serving
 #include "runtime/core/batching/queue_base.h"  // from @xla_serving
 #include "runtime/core/batching/queue_options.h"  // from @xla_serving
+#include "xla/tsl/platform/criticality.h"  // from @xla
 #include "xla/tsl/platform/env.h"  // from @xla
 #include "xla/tsl/platform/errors.h"  // from @xla
 #include "tsl/profiler/lib/connected_traceme.h"  // from @tsl
@@ -402,14 +403,16 @@ bool FifoQueue<TaskType>::IsOpenBatchSchedulable() const {
 template <typename TaskType>
 std::optional<typename FifoQueue<TaskType>::BatchPriorityKey>
 FifoQueue<TaskType>::PeekBatchPriorityInternal() const {
-  const int kHighPriority = 1;
+  // Batches of FIFO queues have the priority of CRITICAL tasks of
+  // priority-aware queues.
+  const auto kHighPriority = tsl::criticality::Criticality::kCritical;
 
   const std::deque<std::unique_ptr<Batch<TaskType>>>& batches = GetBatches();
 
   if (batches.size() >= 2) {
     Batch<TaskType>* batch = batches.front().get();
-    return std::make_pair(kHighPriority,
-                          batch->EarliestTaskStartTime().value());
+    return BatchPriorityKey::FromCriticality(
+        kHighPriority, batch->EarliestTaskStartTime().value());
   }
 
   Batch<TaskType>* open_batch = batches.back().get();
@@ -432,7 +435,8 @@ FifoQueue<TaskType>::PeekBatchPriorityInternal() const {
     return std::nullopt;
   }
 
-  return std::make_pair(kHighPriority, effective_start_time_micros);
+  return BatchPriorityKey::FromCriticality(kHighPriority,
+                                           effective_start_time_micros);
 }
 
 template <typename TaskType>

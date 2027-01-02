@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,6 +43,7 @@
 #include "runtime/core/batching/threadsafe_status.h"  // from @xla_serving
 #include "runtime/core/host_buffer.h"  // from @xla_serving
 #include "runtime/core/value.h"  // from @xla_serving
+#include "runtime/interpreter/context.h"  // from @xla_serving
 #include "runtime/kernel/kernel.h"  // from @xla_serving
 #include "xla/tsl/platform/criticality.h"  // from @xla
 #include "xla/tsl/platform/threadpool.h"  // from @xla
@@ -152,6 +154,16 @@ class BatchResourceBase : public ResourceBase {
     tsl::criticality::Criticality criticality() const override {
       return criticality_val;
     };
+
+    // The latency priority and admission order of the task. See xla_serving::BatchTask.
+    int32_t latency_priority_val = 0;
+    std::optional<int64_t> admission_order_val;
+
+    int32_t latency_priority() const override { return latency_priority_val; }
+
+    std::optional<int64_t> admission_order() const override {
+      return admission_order_val;
+    }
 
     // Returns true if this task is a split subtask.
     bool is_subtask() const override { return is_partial; }
@@ -310,11 +322,20 @@ class BatchResourceBase : public ResourceBase {
   std::string DebugString() const override { return "BatchResourceBase"; }
 
  protected:
-  // Implementation of calling the process batch function.
+  // Runs the batch function on `inputs` and writes its outputs to
+  // `combined_outputs`, then calls `done`.
+  //
+  // `propagated_run_context` is the run context to execute with: that of
+  // `propagated_task` (the task with the latest deadline), with the request ids
+  // of the whole batch and the latency priority and admission order of its
+  // highest-priority task. Those two may come from a different task than the
+  // one whose thread context the batch runs under (the last task of the batch),
+  // and so from a task of a different criticality. Use `propagated_task` only
+  // for what the run context does not hold, such as the execution metadata and
+  // `forced_warmup_batch_size`; its own run context is not the one to use.
   virtual void ProcessFuncBatchImpl(
       const BatchResourceBase::BatchTask& propagated_task,
-      std::vector<int32_t> batch_request_ids,
-      absl::Span<const HostBuffer> inputs,
+      RunContext propagated_run_context, absl::Span<const HostBuffer> inputs,
       std::vector<HostBuffer>* combined_outputs,
       std::function<void(const absl::Status&)> done) const = 0;
 

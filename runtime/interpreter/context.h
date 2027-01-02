@@ -75,6 +75,11 @@ struct RunContext {
       preallocated_output_arrays;
   absl::flat_hash_map<std::string, HostBuffer> preallocated_output_host_buffers;
 
+  // The latency priority and admission order of the request, copied from
+  // `RunOptions`. See `RunOptions::latency_priority`.
+  int32_t latency_priority = 0;
+  std::optional<int64_t> admission_order;
+
   static RunContext Create(const RunOptions& run_options,
                            std::vector<Placement> resolved_placements = {},
                            std::optional<int64_t> callback_id = std::nullopt) {
@@ -87,7 +92,9 @@ struct RunContext {
         .output_placement_map = run_options.output_placement_map,
         .preallocated_output_arrays = run_options.preallocated_output_arrays,
         .preallocated_output_host_buffers =
-            run_options.preallocated_output_host_buffers};
+            run_options.preallocated_output_host_buffers,
+        .latency_priority = run_options.latency_priority,
+        .admission_order = run_options.admission_order};
   }
 };
 

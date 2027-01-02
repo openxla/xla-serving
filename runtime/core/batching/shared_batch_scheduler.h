@@ -147,8 +147,8 @@ class SharedBatchScheduler
     Env* env = Env::Default();
 
     // If set to kPriorityRanked, when multiple queues have available batches to
-    // process, they will be prioritized based on a (priority, arrival_time)
-    // key.
+    // process, they will be prioritized based on a (criticality, latency
+    // priority, admission order, earliest task start time) key.
     QueueSelectionPolicy queue_selection_policy =
         QueueSelectionPolicy::kRoundRobin;
 
@@ -292,9 +292,9 @@ class Queue {
   // batches will be prioritized for execution first (when using
   // QueueSelectionPolicy::kPriorityRanked).
   // - A smaller key value is higher priority than a larger one.
-  // - This is a pair formed from <priority, batch_timestamp>. The exact values
+  // - This is the priority of the first task of the batch. The exact values
   //   used are an implementation detail of PeekBatchPriority().
-  using BatchPriorityKey = std::pair<int, int64_t>;
+  using BatchPriorityKey = typename QueueBase<TaskType>::BatchPriorityKey;
 
   using QueueOptions = ::xla_serving::QueueOptions<TaskType>;
 
@@ -1471,15 +1471,17 @@ Queue<TaskType>::PeekBatchPriority() const {
 template <typename TaskType>
 std::optional<typename Queue<TaskType>::BatchPriorityKey>
 Queue<TaskType>::PeekBatchPriorityImpl() const {
-  const int kHighPriority = 1;
-  const int kLowPriority = 2;
+  // Batches of high and low priority tasks have the priority of CRITICAL and
+  // SHEDDABLE_PLUS tasks of priority aware queues, respectively.
+  const auto kHighPriority = tsl::criticality::Criticality::kCritical;
+  const auto kLowPriority = tsl::criticality::Criticality::kSheddablePlus;
 
   const std::deque<std::unique_ptr<Batch<TaskType>>>& batches = GetBatches();
 
   if (batches.size() >= 2) {
     Batch<TaskType>* batch = batches.front().get();
-    return std::make_pair(kHighPriority,
-                          batch->EarliestTaskStartTime().value());
+    return BatchPriorityKey::FromCriticality(
+        kHighPriority, batch->EarliestTaskStartTime().value());
   }
 
   Batch<TaskType>* open_batch = batches.back().get();
@@ -1523,8 +1525,9 @@ Queue<TaskType>::PeekBatchPriorityImpl() const {
     return std::nullopt;
   }
 
-  int priority = open_batch->empty() ? kLowPriority : kHighPriority;
-  return std::make_pair(priority, effective_start_time_micros);
+  const auto priority = open_batch->empty() ? kLowPriority : kHighPriority;
+  return BatchPriorityKey::FromCriticality(priority,
+                                           effective_start_time_micros);
 }
 
 template <typename TaskType>

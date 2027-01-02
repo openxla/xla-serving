@@ -68,6 +68,19 @@ void MaybeBatchDown(Batch<TaskType>& batch,
   }
 }
 
+// Why a priority queue evicted a task to make room for a new one: the new task
+// has a higher criticality, or the same criticality and a higher latency
+// priority.
+inline constexpr absl::string_view kPriorityQueueEvictionReasonCriticality =
+    "higher_criticality";
+inline constexpr absl::string_view kPriorityQueueEvictionReasonLatencyPriority =
+    "higher_latency_priority";
+
+// Records that a full priority queue evicted a task of the given size. `reason`
+// is one of the `kPriorityQueueEvictionReason` constants above.
+void RecordPriorityQueueEvictedTaskMetrics(int64_t size,
+                                           absl::string_view reason);
+
 }  // namespace xla_serving
 
 #endif  // XLA_SERVING_RUNTIME_BATCHING_BATCH_SCHEDULER_UTILS_H_
