@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -152,6 +153,16 @@ class BatchResourceBase : public ResourceBase {
     tsl::criticality::Criticality criticality() const override {
       return criticality_val;
     };
+
+    // The latency priority and admission order of the task. See xla_serving::BatchTask.
+    int32_t latency_priority_val = 0;
+    std::optional<int64_t> admission_order_val;
+
+    int32_t latency_priority() const override { return latency_priority_val; }
+
+    std::optional<int64_t> admission_order() const override {
+      return admission_order_val;
+    }
 
     // Returns true if this task is a split subtask.
     bool is_subtask() const override { return is_partial; }

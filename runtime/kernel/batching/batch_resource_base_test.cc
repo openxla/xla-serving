@@ -1725,6 +1725,50 @@ TEST(SplitInputTaskTest, SubtaskFailurePropagatesError) {
   EXPECT_TRUE(context.outputs.empty());
 }
 
+TEST(SplitInputTaskTest, SubtasksKeepLatencyPriorityAndAdmissionOrder) {
+  Allocator* allocator = DefaultAllocator::GetInstance();
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), tsl::ThreadOptions(),
+                                      "SplitTaskThreadPool",
+                                      /*num_threads=*/2);
+
+  Kernel::ExecuteContext context;
+  auto task = std::make_unique<BatchResourceBase::BatchTask>();
+  std::vector<int32_t> data(24, 1);
+  task->inputs.push_back(AsHostBuffer<int32_t>(data, xla::ifrt::Shape({6, 4})));
+  task->context = &context;
+  task->num_outputs = 1;
+  task->output = std::make_shared<BatchResourceBase::BufferMatrix>();
+  task->status = std::make_shared<ThreadSafeStatus>();
+  task->guid = 0;
+  task->start_time = 0;
+  task->latency_priority_val = 1;
+  task->admission_order_val = 7;
+  task->set_done_callback([](absl::Status) {});
+
+  std::vector<std::unique_ptr<BatchResourceBase::BatchTask>> split;
+  ASSERT_OK(BatchResourceBase::SplitInputTask(
+      &task, /*open_batch_remaining_slot=*/2, /*max_batch_size=*/4,
+      &thread_pool, &split, allocator));
+  ASSERT_EQ(split.size(), 2);
+
+  std::vector<std::unique_ptr<BatchResourceBase::BatchTask>> resplit;
+  ASSERT_OK(BatchResourceBase::SplitInputTask(
+      &split[1], /*open_batch_remaining_slot=*/1, /*max_batch_size=*/4,
+      &thread_pool, &resplit, allocator));
+  ASSERT_EQ(resplit.size(), 2);
+
+  for (const auto* subtask :
+       {split[0].get(), resplit[0].get(), resplit[1].get()}) {
+    EXPECT_EQ(subtask->latency_priority(), 1);
+    EXPECT_EQ(subtask->admission_order(), 7);
+  }
+
+  split[0]->FinishTask(absl::UnavailableError("No output"));
+  for (auto& subtask : resplit) {
+    subtask->FinishTask(absl::UnavailableError("No output"));
+  }
+}
+
 TEST_F(BatchResourceBaseTest, DefaultPriorityAwareBatchingOptions) {
   BatchResourceBase::BatcherT::QueueOptions queue_options =
       TestBatchResourceBase::GetBatcherQueueOptions(
