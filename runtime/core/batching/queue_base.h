@@ -21,8 +21,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #include "absl/base/thread_annotations.h"  // from @abseil-cpp
@@ -33,6 +35,7 @@
 #include "absl/synchronization/notification.h"  // from @abseil-cpp
 #include "runtime/core/batching/batch_scheduler.h"  // from @xla_serving
 #include "runtime/core/batching/queue_options.h"  // from @xla_serving
+#include "xla/tsl/platform/criticality.h"  // from @xla
 #include "xla/tsl/platform/env.h"  // from @xla
 #include "xla/tsl/platform/errors.h"  // from @xla
 #include "tsl/profiler/lib/connected_traceme.h"  // from @tsl
@@ -40,6 +43,71 @@
 #include "tsl/profiler/lib/traceme.h"  // from @tsl
 namespace xla_serving {
 namespace internal {
+
+// Orderable key of a task (or batch): the task with the smallest key is
+// processed first. That is the task with the highest criticality, then the
+// highest latency priority, then the lowest admission order, then the earliest
+// start time.
+struct TaskPriorityKey {
+  // Admission order of the tasks that do not have one. These are processed
+  // after the tasks of the same criticality and latency priority that do.
+  static constexpr int64_t kUnsetAdmissionOrder =
+      std::numeric_limits<int64_t>::max();
+  static constexpr int32_t kDefaultLatencyPriority = 0;
+  // The supported latency priorities are [0, kNumLatencyPriorities).
+  static constexpr int32_t kNumLatencyPriorities = 2;
+
+  // Returns `latency_priority` if it is supported, and the default latency
+  // priority otherwise.
+  static constexpr int32_t NormalizeLatencyPriority(int32_t latency_priority) {
+    return latency_priority >= 0 && latency_priority < kNumLatencyPriorities
+               ? latency_priority
+               : kDefaultLatencyPriority;
+  }
+
+  tsl::criticality::Criticality criticality;
+  int32_t latency_priority;
+  int64_t admission_order;
+  uint64_t start_time_micros;
+
+  // Returns the key of a task with the given criticality and start time,
+  // default latency priority, and unset admission order.
+  static constexpr TaskPriorityKey FromCriticality(
+      tsl::criticality::Criticality criticality, uint64_t start_time_micros) {
+    return {criticality, kDefaultLatencyPriority, kUnsetAdmissionOrder,
+            start_time_micros};
+  }
+
+  // Returns the key of `task` with the given start time. A task that is not a
+  // `BatchTask` has criticality `kCritical`, the default latency priority, and
+  // no admission order.
+  template <typename TaskType>
+  static TaskPriorityKey FromTask(const TaskType& task,
+                                  uint64_t start_time_micros) {
+    if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
+      return {task.criticality(),
+              NormalizeLatencyPriority(task.latency_priority()),
+              task.admission_order().value_or(kUnsetAdmissionOrder),
+              start_time_micros};
+    } else {
+      return FromCriticality(tsl::criticality::Criticality::kCritical,
+                             start_time_micros);
+    }
+  }
+
+  constexpr bool operator<(const TaskPriorityKey& other) const {
+    if (criticality != other.criticality) {
+      return criticality > other.criticality;
+    }
+    if (latency_priority != other.latency_priority) {
+      return latency_priority > other.latency_priority;
+    }
+    if (admission_order != other.admission_order) {
+      return admission_order < other.admission_order;
+    }
+    return start_time_micros < other.start_time_micros;
+  }
+};
 
 // An abstract base class for task queues used by SharedBatchScheduler.
 // Accepts tasks and accumulates them into batches, and dispenses those batches
@@ -49,7 +117,8 @@ namespace internal {
 //
 // Concrete subclasses act as specific strategy implementations:
 // - FifoQueue: Implements strict eager batching.
-// - PriorityAwareQueue: Implements a 4-level priority system.
+// - PriorityAwareQueue: Orders tasks by criticality, latency priority,
+//   admission order, and arrival time.
 template <typename TaskType>
 class QueueBase {
  public:
@@ -64,9 +133,9 @@ class QueueBase {
   // will be prioritized for execution first (when using
   // QueueSelectionPolicy::kPriorityRanked).
   // - A smaller key value is higher priority than a larger one.
-  // - This is a pair formed from <priority, batch_timestamp>. The exact values
+  // - This is the priority of the first task of the batch. The exact values
   //   used are an implementation detail of PeekBatchPriority().
-  using BatchPriorityKey = std::pair<int, int64_t>;
+  using BatchPriorityKey = TaskPriorityKey;
 
   QueueBase(
       const QueueOptions<TaskType>& options,
